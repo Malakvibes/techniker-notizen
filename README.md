@@ -13,11 +13,14 @@ Die App ist **nur für das Handy** gebaut (Hochformat, Touch-Bedienung). Am PC w
 | `style.css` | Aussehen (Mobile first, Dark Mode automatisch) |
 | `db.js` | Speicherung in IndexedDB (DB `techniker-notizen`) |
 | `photos.js` | Fotos: verkleinern, Vorschaubilder, Vollbild-Ansicht |
+| `addrdata.js` | Eingabehilfe für Adressen (Straßenvorschläge, PLZ, Standort), rechnet nur auf dem Gerät |
+| `data/` | Adressbestand München und Umgebung (OpenStreetMap) und PLZ-Liste (GeoNames) |
 | `app.js` | Logik: Liste, Suche, Adressen, Notizen, Export/Import |
 | `sw.js` | Service Worker: macht die App offline-fähig |
 | `manifest.webmanifest`, `icons/` | Installation als App auf dem Startbildschirm |
 | `tools/serve.mjs` | kleiner lokaler Webserver (Node.js) |
 | `tools/make-icons.mjs` | erzeugt die Icons neu |
+| `tools/build-address-data.mjs` | erzeugt `data/` neu (nur beim Entwickeln nötig, siehe unten) |
 
 Es gibt keinen Build-Schritt und keine Abhängigkeiten.
 
@@ -97,6 +100,37 @@ Beim Start bittet die App den Browser um **dauerhaften Speicher**, damit er die 
   Im Abschnitt „Fotos“ bzw. „Videos“ liegen alle Dateien der Adresse, die neuesten zuerst. Im Vollbild führt **„Zur Notiz“** zur passenden Notiz.
 - **„In Karten öffnen“** startet die Navigation über Google Maps.
 
+## Adresse schnell eingeben
+
+- **Straße tippen**: Schon nach wenigen Buchstaben erscheinen Vorschläge mit Ort, z. B. „leopoldstr“ → „Leopoldstraße · München“.
+  Umlaute sind egal („muellerstr“ und „mullerstr“ finden „Müllerstraße“). Eigene, schon angelegte Straßen stehen oben.
+  Nach dem Antippen fehlt nur noch die **Hausnummer**. Sobald sie getippt ist, trägt die App die passende **PLZ** ein.
+- **PLZ tippen** füllt den Ort.
+- Selbst eingetippte PLZ oder Orte überschreibt die App nie.
+- **„Standort übernehmen“** trägt Straße, PLZ und Ort ein und zeigt die nächsten **Hausnummern zum Antippen**, mit Entfernung.
+  Die Hausnummer wird bewusst **nicht** automatisch gesetzt, weil GPS in der Stadt oft 5–30 m danebenliegt.
+  Ist die Messung ungenauer als ±30 m, erscheint ein Warnhinweis.
+- Die App speichert zur Adresse die Koordinaten des Hauses aus dem Adressbestand. Bei „Standort übernehmen“ ohne passenden Treffer speichert sie die GPS-Position.
+
+### Datenschutz
+
+Straßenvorschläge, PLZ und die Suche nach Hausnummern rechnen **vollständig auf dem Gerät** mit den Dateien in `data/`.
+Dabei sendet die App nichts ins Internet, es gibt keinen Kartendienst und keine Dritten.
+Den Standort ermittelt das Handy selbst. Die App liest nur das Ergebnis aus und gibt es nicht weiter.
+Hinweis: Android und iOS können für die Ortung zusätzlich WLAN und Mobilfunk nutzen. Das ist eine Einstellung des Betriebssystems, nicht der App.
+
+### Adressdaten aktualisieren (nur Entwicklung)
+
+```
+node tools/build-address-data.mjs
+```
+
+Das Skript lädt einmalig alle Hausnummern im Gebiet München und Umgebung über die Overpass-API (OpenStreetMap) sowie die PLZ-Liste von GeoNames.
+Es schreibt `data/adressen-muenchen.json` und `data/plz-orte.json`. Danach `VERSION` in `sw.js` erhöhen, committen und pushen.
+Zwischenergebnisse landen in `tools/.cache/` (nicht im Repo). Zum kompletten Neuladen diesen Ordner löschen.
+
+Quellen: Adressen © OpenStreetMap-Mitwirkende, Lizenz ODbL (openstreetmap.org/copyright). Postleitzahlen: GeoNames (geonames.org), Lizenz CC BY 4.0.
+
 ## Datenformat (Export)
 
 ```json
@@ -104,7 +138,7 @@ Beim Start bittet die App den Browser um **dauerhaften Speicher**, damit er die 
   "app": "techniker-notizen",
   "schemaVersion": 2,
   "exportedAt": "2026-12-06T18:30:00.000Z",
-  "addresses": [{ "id": "…", "name": "", "street": "", "zip": "", "city": "", "contact": "", "tags": [], "createdAt": "…", "updatedAt": "…" }],
+  "addresses": [{ "id": "…", "name": "", "street": "", "zip": "", "city": "", "contact": "", "tags": [], "lat": 48.15, "lon": 11.58, "createdAt": "…", "updatedAt": "…" }],
   "notes": [{ "id": "…", "addressId": "…", "text": "", "pinned": false, "createdAt": "…", "updatedAt": "…" }],
   "photos": [{ "id": "…", "noteId": "…", "addressId": "…", "width": 1280, "height": 960, "createdAt": "…",
                "image": "data:image/jpeg;base64,…", "thumb": "data:image/jpeg;base64,…" }]
@@ -112,4 +146,5 @@ Beim Start bittet die App den Browser um **dauerhaften Speicher**, damit er die 
 ```
 
 Es gibt zwei Versionsnummern: `DB_VERSION` in `db.js` (mit schrittweisen Migrationen in `onupgradeneeded`) und `SCHEMA_VERSION` für das Exportformat.
-Version 2 hat den Store `photos` ergänzt. Vorhandene Daten bleiben beim Update erhalten.
+Version 2 hat den Store `photos` ergänzt, Version 3 die Unterscheidung Foto/Video (`kind`). `lat`/`lon` sind optional.
+Vorhandene Daten bleiben beim Update erhalten.

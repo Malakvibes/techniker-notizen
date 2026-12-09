@@ -2,7 +2,7 @@
  *
  * WICHTIG: Nach jeder Änderung an einer App-Datei VERSION erhöhen,
  * sonst bekommen installierte Geräte die neue Version nicht. */
-const VERSION = 'v4';
+const VERSION = 'v5';
 const CACHE = `techniker-notizen-${VERSION}`;
 const FILES = [
   './',
@@ -10,7 +10,10 @@ const FILES = [
   './style.css',
   './db.js',
   './photos.js',
+  './addrdata.js',
   './app.js',
+  './data/adressen-muenchen.json',
+  './data/plz-orte.json',
   './manifest.webmanifest',
   './icons/favicon.svg',
   './icons/icon-192.png',

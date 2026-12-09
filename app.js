@@ -1,7 +1,7 @@
 /* Techniker-Notizen – App-Logik (Vanilla JS, kein Build). */
 'use strict';
 
-const APP_VERSION = '1.3.0';
+const APP_VERSION = '1.4.0';
 const BACKUP_WARN_DAYS = 14;
 const MAX_RESULTS = 200;
 
@@ -339,6 +339,7 @@ const ICON = {
   trash: svg('<path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M19 6l-1 14H6L5 6"/><path d="M10 11v6M14 11v6"/>'),
   pin: svg('<path d="M12 17v5"/><path d="M9 3h6l-1 6 4 4H6l4-4-1-6z"/>'),
   map: svg('<path d="M12 21s-7-6.2-7-11.5A7 7 0 0 1 19 9.5C19 14.8 12 21 12 21z"/><circle cx="12" cy="9.5" r="2.5"/>'),
+  locate: svg('<circle cx="12" cy="12" r="7"/><circle cx="12" cy="12" r="2.5"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/>'),
   search: svg('<circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/>'),
   plus: svg('<path d="M12 5v14M5 12h14"/>'),
   forward: svg('<path d="M9 18l6-6-6-6"/>'),
@@ -940,13 +941,22 @@ function renderForm(id) {
       <form id="address-form" class="card form" novalidate>
         <label class="field"><span>Name / Firma <em>(optional)</em></span>
           <input name="name" value="${esc(a.name)}" autocomplete="off" placeholder="z. B. Bäckerei Müller"></label>
-        <label class="field"><span>Straße und Hausnummer</span>
-          <input name="street" value="${esc(a.street)}" autocomplete="off" placeholder="z. B. Hauptstraße 12"></label>
+        <div class="street-wrap">
+          <label class="field"><span>Straße und Hausnummer</span>
+            <input name="street" value="${esc(a.street)}" autocomplete="off" placeholder="z. B. Hauptstraße 12"
+              role="combobox" aria-autocomplete="list" aria-controls="street-suggest" aria-expanded="false"></label>
+          <div id="street-suggest" class="suggest" role="listbox" aria-label="Vorschläge" hidden></div>
+          <p id="street-hint" class="field-hint" hidden></p>
+        </div>
         <div class="field-row">
           <label class="field field-zip"><span>PLZ</span>
             <input name="zip" value="${esc(a.zip)}" inputmode="numeric" autocomplete="off" maxlength="10"></label>
           <label class="field"><span>Ort</span>
             <input name="city" value="${esc(a.city)}" autocomplete="off"></label>
+        </div>
+        <div class="geo">
+          <button type="button" class="btn secondary small" id="geo-btn">${ICON.locate}<span>Standort übernehmen</span></button>
+          <div id="geo-result" class="geo-result" hidden></div>
         </div>
         <label class="field"><span>Ansprechpartner / Telefon <em>(optional)</em></span>
           <input name="contact" value="${esc(a.contact)}" autocomplete="off" placeholder="z. B. Frau Weber, 0171 1234567"></label>
@@ -961,6 +971,7 @@ function renderForm(id) {
     </main>`;
 
   const form = $('#address-form');
+  const autofill = setupAddressAutofill(form, existing);
   if (!existing) form.elements.name.focus();
   form.addEventListener('submit', async (e) => {
     e.preventDefault();
@@ -973,6 +984,8 @@ function renderForm(id) {
       contact: f.contact.value.trim(),
       tags: parseTags(f.tags.value),
     };
+    const coords = autofill.coords(data);
+    if (coords) Object.assign(data, coords);
     if (!data.name && !data.street && !data.city) {
       const err = $('#form-error');
       err.textContent = 'Bitte mindestens Name, Straße oder Ort angeben.';
@@ -982,7 +995,9 @@ function renderForm(id) {
     }
     try {
       if (existing) {
-        await saveAddress({ ...existing, ...data, updatedAt: nowIso() });
+        const rec = { ...existing, ...data, updatedAt: nowIso() };
+        if (!coords) { delete rec.lat; delete rec.lon; }
+        await saveAddress(rec);
         toast('Adresse gespeichert');
         goBack(addrHash(id));
       } else {
@@ -1009,6 +1024,242 @@ function renderForm(id) {
       showError(err);
     }
   });
+}
+
+/* ---------- Eingabehilfe: Straße → PLZ/Ort, Standort → Hausnummern (alles offline) ---------- */
+
+const GEO_GOOD_ACCURACY = 30; // Meter: darüber Hinweis „ungenau“
+
+function setupAddressAutofill(form, existing) {
+  const f = form.elements;
+  const box = $('#street-suggest');
+  const hint = $('#street-hint');
+  const geoBtn = $('#geo-btn');
+  const geoBox = $('#geo-result');
+  let items = [];
+  let active = -1;
+  let chosen = null;  // { street, city } – zuletzt gewählter Vorschlag
+  let gps = null;     // { lat, lon } aus „Standort übernehmen“
+  const startStreet = existing ? existing.street : '';
+  const startZip = existing ? existing.zip : '';
+
+  AddressData.load().catch(() => {}); // im Hintergrund; ohne Daten bleibt das Formular normal nutzbar
+
+  // PLZ/Ort nur automatisch füllen, wenn leer oder schon automatisch gefüllt
+  const canFill = (el) => !el.value.trim() || el.dataset.auto === '1';
+  const fill = (el, value, force = false) => {
+    if (!value || !(force || canFill(el))) return;
+    el.value = value;
+    el.dataset.auto = '1';
+  };
+  for (const el of [f.zip, f.city]) el.addEventListener('input', () => { delete el.dataset.auto; });
+
+  function ownStreets() {
+    const out = [];
+    for (const a of state.addresses.values()) {
+      if (existing && a.id === existing.id) continue;
+      const { street } = AddressData.splitStreet(a.street);
+      if (street) out.push({ street, zip: a.zip, city: a.city });
+    }
+    return out;
+  }
+
+  function showHint(text) {
+    hint.textContent = text || '';
+    hint.hidden = !text;
+  }
+
+  function closeList() {
+    box.hidden = true;
+    box.innerHTML = '';
+    items = [];
+    active = -1;
+    f.street.setAttribute('aria-expanded', 'false');
+  }
+
+  function renderList() {
+    if (!items.length) { closeList(); return; }
+    box.innerHTML = items.map((it, i) => `
+      <button type="button" class="suggest-item${i === active ? ' active' : ''}" role="option" data-i="${i}" aria-selected="${i === active}">
+        <span class="suggest-street">${esc(it.street)}</span>
+        <span class="suggest-place">${esc([it.zips.length === 1 ? it.zips[0] : '', it.city].filter(Boolean).join(' '))}${it.own ? ' · eigene' : ''}</span>
+      </button>`).join('');
+    box.hidden = false;
+    hint.hidden = true; // Liste liegt sonst über dem Hinweis
+    f.street.setAttribute('aria-expanded', 'true');
+  }
+
+  // Eingetippte Hausnummer → PLZ/Ort und Koordinaten aus den Offline-Daten
+  function lookup() {
+    const { street, hn } = AddressData.splitStreet(f.street.value);
+    if (!street) { showHint(''); return; }
+    const wantCity = chosen && chosen.street === street ? chosen.city : f.city.value.trim();
+    const hit = hn ? AddressData.find(street, hn, wantCity) : null;
+    if (hit) {
+      fill(f.zip, hit.zip);
+      fill(f.city, hit.city);
+      showHint('');
+      return;
+    }
+    const si = AddressData.streetInfo(street);
+    if (!si) { showHint(''); return; }
+    const places = chosen && chosen.street === si.street ? si.cities.filter((c) => c.city === chosen.city) : si.cities;
+    if (places.length === 1) {
+      fill(f.city, places[0].city);
+      if (places[0].zips.length === 1) fill(f.zip, places[0].zips[0]);
+    }
+    if (!hn) showHint('Jetzt nur noch die Hausnummer eintippen.');
+    else showHint(places.length === 1 && places[0].zips.length > 1 ? 'Hausnummer nicht im Adressbestand – PLZ bitte prüfen.' : '');
+  }
+
+  function choose(i) {
+    const it = items[i];
+    if (!it) return;
+    chosen = { street: it.street, city: it.city };
+    f.street.value = `${it.street} `;
+    fill(f.city, it.city, true);
+    if (it.zips.length === 1) fill(f.zip, it.zips[0], true);
+    else if (f.zip.dataset.auto === '1') { f.zip.value = ''; }
+    closeList();
+    f.street.focus();
+    f.street.setSelectionRange(f.street.value.length, f.street.value.length);
+    lookup();
+  }
+
+  function onStreetInput() {
+    const { street, hn } = AddressData.splitStreet(f.street.value);
+    closeList();
+    if (!hn && street) {
+      items = AddressData.suggest(street, ownStreets());
+      // Genau gewählte Straße nicht nochmals vorschlagen
+      if (items.length === 1 && chosen && items[0].street === street.trim() && items[0].city === chosen.city) items = [];
+      active = -1;
+    }
+    lookup();
+    if (items.length) renderList();
+  }
+
+  f.street.addEventListener('input', () => {
+    if (AddressData.isReady()) onStreetInput();
+    else AddressData.load().then(onStreetInput, () => {});
+  });
+  f.street.addEventListener('keydown', (e) => {
+    if (box.hidden) return;
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      active = (active + (e.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length;
+      renderList();
+    } else if (e.key === 'Enter' && active >= 0) {
+      e.preventDefault();
+      choose(active);
+    } else if (e.key === 'Escape') {
+      closeList();
+    }
+  });
+  f.street.addEventListener('blur', () => setTimeout(closeList, 150));
+  // pointerdown: Fokus im Feld lassen, damit die Tastatur nicht zu- und wieder aufgeht
+  box.addEventListener('pointerdown', (e) => e.preventDefault());
+  box.addEventListener('click', (e) => {
+    const btn = e.target.closest('.suggest-item');
+    if (btn) choose(Number(btn.dataset.i));
+  });
+
+  f.zip.addEventListener('input', () => {
+    const zip = f.zip.value.trim();
+    if (!/^\d{5}$/.test(zip)) return;
+    const run = () => {
+      const cities = AddressData.citiesForZip(zip);
+      if (cities.length) fill(f.city, cities[0]);
+    };
+    AddressData.load().then(run, () => {});
+  });
+
+  // ---------- Standort übernehmen ----------
+
+  function geoMessage(html, warn = false) {
+    geoBox.innerHTML = html;
+    geoBox.classList.toggle('warn', warn);
+    geoBox.hidden = !html;
+  }
+
+  function position() {
+    return new Promise((resolve, reject) => {
+      if (!('geolocation' in navigator)) { reject(new Error('Dieses Gerät kann keinen Standort bestimmen.')); return; }
+      navigator.geolocation.getCurrentPosition(resolve, (err) => {
+        const msg = {
+          1: 'Standortzugriff ist nicht erlaubt. Bitte in den Browser-Einstellungen für diese App freigeben.',
+          2: 'Standort nicht verfügbar. Ist GPS eingeschaltet?',
+          3: 'Standort konnte nicht rechtzeitig bestimmt werden. Bitte im Freien erneut versuchen.',
+        }[err.code] || 'Standort konnte nicht bestimmt werden.';
+        reject(new Error(msg));
+      }, { enableHighAccuracy: true, timeout: 20000, maximumAge: 0 });
+    });
+  }
+
+  geoBtn.addEventListener('click', async () => {
+    geoBtn.disabled = true;
+    const label = geoBtn.querySelector('span');
+    label.textContent = 'Standort wird bestimmt …';
+    geoMessage('');
+    try {
+      const [pos] = await Promise.all([position(), AddressData.load()]);
+      const { latitude: lat, longitude: lon, accuracy } = pos.coords;
+      gps = { lat: Math.round(lat * 1e6) / 1e6, lon: Math.round(lon * 1e6) / 1e6 };
+      const radius = Math.max(60, Math.min(250, accuracy * 2));
+      const near = AddressData.nearest(lat, lon, 6, radius);
+      const acc = Math.round(accuracy);
+      if (!near.length) {
+        geoMessage(`<p>Keine Adresse im Umkreis von ${Math.round(radius)} m gefunden (±${acc} m).
+          Die Adressdaten umfassen ${esc((AddressData.info() || {}).area || 'München')}.</p>`, true);
+        return;
+      }
+      const top = near[0];
+      chosen = { street: top.street, city: top.city };
+      f.street.value = `${top.street} `;
+      fill(f.zip, top.zip, true);
+      fill(f.city, top.city, true);
+      closeList();
+      showHint('');
+      const chips = near.map((p, i) => `
+        <button type="button" class="chip" data-i="${i}">${esc(p.street === top.street ? p.hn : `${p.street} ${p.hn}`)}<small>${p.dist} m</small></button>`).join('');
+      geoMessage(`
+        <p class="${accuracy > GEO_GOOD_ACCURACY ? 'geo-warn' : 'muted'}">${accuracy > GEO_GOOD_ACCURACY
+          ? `Ungenau (±${acc} m) – Hausnummer bitte vor Ort prüfen.`
+          : `Genauigkeit ±${acc} m. Hausnummer antippen oder eintippen:`}</p>
+        <div class="chips">${chips}</div>`, accuracy > GEO_GOOD_ACCURACY);
+      geoBox.querySelectorAll('.chip').forEach((chip) => chip.addEventListener('click', () => {
+        const p = near[Number(chip.dataset.i)];
+        chosen = { street: p.street, city: p.city };
+        f.street.value = `${p.street} ${p.hn}`;
+        fill(f.zip, p.zip, true);
+        fill(f.city, p.city, true);
+        geoBox.querySelectorAll('.chip').forEach((c) => c.classList.toggle('selected', c === chip));
+        showHint('');
+      }));
+      f.street.focus();
+      f.street.setSelectionRange(f.street.value.length, f.street.value.length);
+    } catch (err) {
+      geoMessage(`<p>${esc(err.message || 'Adressdaten konnten nicht geladen werden.')}</p>`, true);
+    } finally {
+      geoBtn.disabled = false;
+      label.textContent = 'Standort übernehmen';
+    }
+  });
+
+  return {
+    /* Koordinaten zum Speichern: Adresspunkt aus den Daten > GPS > bisherige (wenn unverändert). */
+    coords(data) {
+      const { street, hn } = AddressData.splitStreet(data.street);
+      const hit = hn ? AddressData.find(street, hn, data.city) : null;
+      if (hit && (!data.zip || hit.zip === data.zip)) return { lat: hit.lat, lon: hit.lon };
+      if (gps) return gps;
+      if (existing && data.street === startStreet && data.zip === startZip) {
+        const c = coordsOf(existing);
+        if (c.lat !== undefined) return c;
+      }
+      return null;
+    },
+  };
 }
 
 function parseTags(value) {
@@ -1087,8 +1338,21 @@ function renderSettings() {
         <button class="btn danger-outline" data-action="clear-all">${ICON.trash}<span>Alle Daten löschen</span></button>
       </section>
 
+      <section class="card">
+        <h2>Adressdaten</h2>
+        <p class="muted small" id="addrdata-info">Straßenvorschläge und „Standort übernehmen“ nutzen Adressdaten, die mit der App
+          auf dem Gerät liegen. Dabei wird nichts ins Internet gesendet.</p>
+        <p class="muted small">Adressen: © OpenStreetMap-Mitwirkende, Lizenz ODbL (openstreetmap.org/copyright).<br>
+          Postleitzahlen: GeoNames (geonames.org), Lizenz CC BY 4.0.</p>
+      </section>
+
       <p class="about muted">Techniker-Notizen ${APP_VERSION} · funktioniert offline · keine Daten verlassen das Gerät</p>
     </main>`;
+
+  AddressData.load().then((info) => {
+    const el = $('#addrdata-info');
+    if (el && info) el.insertAdjacentHTML('beforeend', ` Gebiet: ${esc(info.area)}, Stand ${esc(formatDate(info.generated))}.`);
+  }, () => {});
 
   $('#import-form').addEventListener('submit', async (e) => {
     e.preventDefault();
@@ -1218,6 +1482,12 @@ async function exportShare() {
 }
 
 /* Backup prüfen und bereinigen. Wirft einen Fehler mit verständlicher Meldung. */
+/* Optionale Koordinaten einer Adresse: nur übernehmen, wenn beide gültig sind. */
+function coordsOf(a) {
+  const ok = (v, lim) => typeof v === 'number' && Number.isFinite(v) && Math.abs(v) <= lim;
+  return ok(a.lat, 90) && ok(a.lon, 180) ? { lat: a.lat, lon: a.lon } : {};
+}
+
 function validateBackup(data) {
   if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('Die Datei enthält keine gültige Sicherung.');
   if (typeof data.schemaVersion !== 'number' || data.schemaVersion < 1) throw new Error('Die Datei ist keine Sicherung dieser App (schemaVersion fehlt).');
@@ -1263,6 +1533,7 @@ function validateBackup(data) {
       city: str(a.city, what),
       contact: str(a.contact, what),
       tags: (a.tags || []).map((t) => str(t, what)).filter(Boolean),
+      ...coordsOf(a),
       createdAt: date(a.createdAt, what),
       updatedAt: date(a.updatedAt, what),
     });
