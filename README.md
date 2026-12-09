@@ -92,6 +92,9 @@ Beim Start bittet die App den Browser um **dauerhaften Speicher**, damit er die 
   Zum Blättern wischen oder die Pfeile nutzen. Ein Tipp aufs Bild blendet die Bedienelemente aus und ein, zum Schließen die Zurück-Taste oder ✕.
   Fotos entfernen oder ergänzen geht über **Bearbeiten** (Stift) an der Notiz.
   Die App verkleinert die Bilder vor dem Speichern auf max. 1280 px bei 70 % JPEG-Qualität (ca. 100–200 KB pro Foto). So bleiben Speicher und Sicherung klein.
+- **Aufbau einer Adresse** in aufklappbaren Abschnitten: **Angepinnt**, **Notizen**, **Fotos** und **Videos**, jeweils mit Anzahl.
+  Die App merkt sich pro Adresse, welche Abschnitte offen sind. Unter jeder Notiz stehen höchstens 4 Kacheln, bei mehr Dateien zeigt „+N“ den Rest.
+  Im Abschnitt „Fotos“ bzw. „Videos“ liegen alle Dateien der Adresse, die neuesten zuerst. Im Vollbild führt **„Zur Notiz“** zur passenden Notiz.
 - **„In Karten öffnen“** startet die Navigation über Google Maps.
 
 ## Datenformat (Export)

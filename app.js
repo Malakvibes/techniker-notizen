@@ -1,7 +1,7 @@
 /* Techniker-Notizen – App-Logik (Vanilla JS, kein Build). */
 'use strict';
 
-const APP_VERSION = '1.2.0';
+const APP_VERSION = '1.3.0';
 const BACKUP_WARN_DAYS = 14;
 const MAX_RESULTS = 200;
 
@@ -11,12 +11,13 @@ const state = {
   addresses: new Map(),     // id → Address
   notes: new Map(),         // id → Note
   notesByAddress: new Map(),// addressId → Note[]
-  photosByNote: new Map(),  // noteId → photoId[] (nur IDs, Bilder bleiben in der DB)
-  pendingPhotos: new Map(), // addressId → noch nicht gespeicherte Fotos der neuen Notiz
+  mediaByNote: new Map(),   // noteId → [{ id, kind }] in Aufnahme-Reihenfolge (Dateien bleiben in der DB)
+  pendingMedia: new Map(),  // addressId → noch nicht gespeicherte Medien der neuen Notiz
+  expandedNotes: new Set(), // Notizen, deren Medien-Streifen komplett aufgeklappt ist
   query: sessionStorage.getItem('tn-query') || '',
   lastExport: null,         // ISO-String
   listScroll: 0,
-  noteEdit: null,           // { id, removed: Set<photoId>, added: [] } während eine Notiz bearbeitet wird
+  noteEdit: null,           // { id, removed: Set<mediaId>, added: [] } während eine Notiz bearbeitet wird
 };
 
 let searchCache = null; // wird bei jeder Änderung verworfen
@@ -32,39 +33,63 @@ function reindex() {
 }
 
 async function loadAll() {
-  const [addresses, notes, photoIndex, lastExport] = await Promise.all([
+  const [addresses, notes, mediaIndex, lastExport] = await Promise.all([
     DB.getAll('addresses'),
     DB.getAll('notes'),
-    DB.photoIndex(),
+    DB.mediaIndex(),
     DB.getMeta('lastExport'),
   ]);
   state.addresses = new Map(addresses.map((a) => [a.id, a]));
   state.notes = new Map(notes.map((n) => [n.id, n]));
-  state.photosByNote = new Map();
-  for (const [noteId, photoId] of photoIndex) {
-    if (!state.photosByNote.has(noteId)) state.photosByNote.set(noteId, []);
-    state.photosByNote.get(noteId).push(photoId);
+  state.mediaByNote = new Map();
+  for (const [noteId, kind, id] of mediaIndex) {
+    if (!state.mediaByNote.has(noteId)) state.mediaByNote.set(noteId, []);
+    state.mediaByNote.get(noteId).push({ id, kind });
   }
-  for (const list of state.photosByNote.values()) list.sort();
+  for (const list of state.mediaByNote.values()) list.sort(byMediaId);
   state.lastExport = lastExport || null;
   reindex();
 }
 
-function photosOf(noteId) {
-  return state.photosByNote.get(noteId) || [];
+/* Medien-IDs sind zeitlich sortierbar (siehe newMediaId). */
+const byMediaId = (a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+
+function mediaOf(noteId) {
+  return state.mediaByNote.get(noteId) || [];
 }
 
-function photoCountOfAddress(addressId) {
-  return notesOf(addressId).reduce((sum, n) => sum + photosOf(n.id).length, 0);
+function mediaIdsOf(noteId) {
+  return mediaOf(noteId).map((m) => m.id);
 }
 
-function totalPhotoCount() {
+/* Alle Medien einer Adresse (optional nur eine Art), neueste zuerst, mit noteId. */
+function mediaOfAddress(addressId, kind) {
+  const out = [];
+  for (const n of notesOf(addressId)) {
+    for (const m of mediaOf(n.id)) if (!kind || m.kind === kind) out.push({ ...m, noteId: n.id });
+  }
+  return out.sort(byMediaId).reverse();
+}
+
+function mediaCountOfAddress(addressId, kind) {
+  return mediaOfAddress(addressId, kind).length;
+}
+
+function totalMediaCount(kind) {
   let sum = 0;
-  for (const list of state.photosByNote.values()) sum += list.length;
+  for (const list of state.mediaByNote.values()) sum += list.filter((m) => !kind || m.kind === kind).length;
   return sum;
 }
 
 const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
+
+/* „3 Fotos und 1 Video“ */
+function mediaLabel(photos, videos) {
+  const parts = [];
+  if (photos) parts.push(plural(photos, 'Foto', 'Fotos'));
+  if (videos) parts.push(plural(videos, 'Video', 'Videos'));
+  return parts.join(' und ');
+}
 
 /* ---------- Hilfsfunktionen ---------- */
 
@@ -317,6 +342,8 @@ const ICON = {
   search: svg('<circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/>'),
   plus: svg('<path d="M12 5v14M5 12h14"/>'),
   forward: svg('<path d="M9 18l6-6-6-6"/>'),
+  chevron: svg('<path d="M6 9l6 6 6-6"/>'),
+  play: '<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" focusable="false" fill="currentColor"><path d="M7 4.5v15l13-7.5z"/></svg>',
   close: svg('<path d="M18 6L6 18M6 6l12 12"/>'),
   undo: svg('<path d="M3 7v6h6"/><path d="M21 17a9 9 0 0 0-15-6.7L3 13"/>'),
   camera: svg('<path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/>'),
@@ -532,7 +559,8 @@ function renderResults() {
   const shown = results.slice(0, MAX_RESULTS);
   list.innerHTML = shown.map(({ address: a, matchingNotes }) => {
     const count = notesOf(a.id).length;
-    const photoCount = photoCountOfAddress(a.id);
+    const photoCount = mediaCountOfAddress(a.id, 'photo');
+    const videoCount = mediaCountOfAddress(a.id, 'video');
     const lastNote = lastNoteDate(a.id);
     const place = [a.zip, a.city].filter(Boolean).join(' ');
     const hasName = Boolean(a.name);
@@ -549,7 +577,7 @@ function renderResults() {
           ${searching && a.contact && tokens.some((t) => tokenIn(t, { A: fold(a.contact, 'A'), B: fold(a.contact, 'B') }))
             ? `<div class="card-line muted">${highlight(a.contact, tokens)}</div>` : ''}
           ${tagChips(a.tags, tokens)}
-          <div class="card-meta">${count === 0 ? 'Keine Notizen' : plural(count, 'Notiz', 'Notizen')}${photoCount ? ` · ${plural(photoCount, 'Foto', 'Fotos')}` : ''}${lastNote ? ` · letzte ${formatDate(lastNote)}` : ''}</div>
+          <div class="card-meta">${count === 0 ? 'Keine Notizen' : plural(count, 'Notiz', 'Notizen')}${photoCount ? ` · ${plural(photoCount, 'Foto', 'Fotos')}` : ''}${videoCount ? ` · ${plural(videoCount, 'Video', 'Videos')}` : ''}${lastNote ? ` · letzte ${formatDate(lastNote)}` : ''}</div>
           ${snippets}${more}
         </a>
       </li>`;
@@ -602,7 +630,7 @@ function renderDetail(id) {
         </div>
       </form>
 
-      <div id="notes"></div>
+      <div id="sections"></div>
 
       <div class="danger-zone">
         <button class="btn danger-outline" data-action="delete-address" data-id="${esc(id)}">${ICON.trash}<span>Adresse löschen</span></button>
@@ -625,21 +653,21 @@ function renderDetail(id) {
     if (!text && !pending.length) { textarea.focus(); return; }
     try {
       await createNote(id, text, $('#note-pin').checked, pending);
-      state.pendingPhotos.delete(id);
+      state.pendingMedia.delete(id);
       sessionStorage.removeItem(draftKey);
       textarea.value = '';
       $('#note-pin').checked = false;
       autoGrow(textarea);
-      renderPendingPhotos(id);
-      renderNotes(id);
+      renderPendingMedia(id);
+      renderSections(id);
       toast('Notiz gespeichert');
     } catch (err) {
       showError(err);
     }
   });
 
-  renderPendingPhotos(id);
-  renderNotes(id);
+  renderPendingMedia(id);
+  renderSections(id);
 }
 
 /* ---------- Fotos in Formularen ---------- */
@@ -655,21 +683,44 @@ function photoPickers() {
 }
 
 function pendingFor(addressId) {
-  if (!state.pendingPhotos.has(addressId)) state.pendingPhotos.set(addressId, []);
-  return state.pendingPhotos.get(addressId);
+  if (!state.pendingMedia.has(addressId)) state.pendingMedia.set(addressId, []);
+  return state.pendingMedia.get(addressId);
 }
 
-/* Kachel für ein noch nicht gespeichertes Foto. */
+const kindName = (kind) => (kind === 'video' ? 'Video' : 'Foto');
+
+/* Play-Symbol + Dauer über einem Video-Vorschaubild. */
+function videoBadge(id, duration) {
+  return `<span class="video-badge">${ICON.play}<span class="dur"${id ? ` data-dur="${esc(id)}"` : ''}>${duration ? formatDuration(duration) : ''}</span></span>`;
+}
+
+function formatDuration(sec) {
+  const s = Math.max(0, Math.round(sec || 0));
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+}
+
+/* Kachel für eine noch nicht gespeicherte Datei. */
 function pendingTile(p) {
-  if (p.busy) return '<div class="photo busy" aria-label="Bild wird verarbeitet"><span class="spinner"></span></div>';
+  if (p.busy) return '<div class="photo busy" aria-label="Datei wird verarbeitet"><span class="spinner"></span></div>';
   return `
-    <div class="photo">
-      <img src="${esc(p.url)}" alt="Neues Foto">
-      <button type="button" class="photo-remove" data-action="remove-pending" data-tmp="${esc(p.tmpId)}" aria-label="Foto entfernen">${ICON.close}</button>
+    <div class="photo${p.kind === 'video' ? ' video' : ''}">
+      <img src="${esc(p.url)}" alt="Neues ${kindName(p.kind)}">
+      ${p.kind === 'video' ? videoBadge(null, p.duration) : ''}
+      <button type="button" class="photo-remove" data-action="remove-pending" data-tmp="${esc(p.tmpId)}" aria-label="${kindName(p.kind)} entfernen">${ICON.close}</button>
     </div>`;
 }
 
-function renderPendingPhotos(addressId) {
+/* Kachel für eine gespeicherte Datei, die per Tipp im Vollbild öffnet. */
+function mediaTile(m, index, scope) {
+  return `
+    <button type="button" class="photo${m.kind === 'video' ? ' video' : ''}" data-action="view-media" data-scope="${scope}" data-index="${index}"
+      aria-label="${kindName(m.kind)} ${index + 1} öffnen">
+      <img data-thumb="${esc(m.id)}" alt="">
+      ${m.kind === 'video' ? videoBadge(m.id) : ''}
+    </button>`;
+}
+
+function renderPendingMedia(addressId) {
   const box = $('#pending-photos');
   if (!box) return;
   const list = pendingFor(addressId);
@@ -678,17 +729,18 @@ function renderPendingPhotos(addressId) {
 }
 
 /* Fotogitter im Bearbeiten-Modus: vorhandene (entfernbar) + neue. */
-function renderEditPhotos() {
+function renderEditMedia() {
   const edit = state.noteEdit;
   const box = edit && $(`.note[data-id="${CSS.escape(edit.id)}"] .edit-photos`);
   if (!box) return;
-  const existing = photosOf(edit.id).map((pid) => {
-    const removed = edit.removed.has(pid);
+  const existing = mediaOf(edit.id).map((m) => {
+    const removed = edit.removed.has(m.id);
     return `
-      <div class="photo${removed ? ' removed' : ''}">
-        <img data-thumb="${esc(pid)}" alt="Foto">
-        <button type="button" class="photo-remove" data-action="toggle-remove-photo" data-photo="${esc(pid)}"
-          aria-label="${removed ? 'Foto behalten' : 'Foto entfernen'}">${removed ? ICON.undo : ICON.close}</button>
+      <div class="photo${removed ? ' removed' : ''}${m.kind === 'video' ? ' video' : ''}">
+        <img data-thumb="${esc(m.id)}" alt="${kindName(m.kind)}">
+        ${m.kind === 'video' ? videoBadge(m.id) : ''}
+        <button type="button" class="photo-remove" data-action="toggle-remove-photo" data-photo="${esc(m.id)}"
+          aria-label="${kindName(m.kind)} ${removed ? 'behalten' : 'entfernen'}">${removed ? ICON.undo : ICON.close}</button>
       </div>`;
   }).join('');
   const html = existing + edit.added.map(pendingTile).join('');
@@ -717,7 +769,7 @@ async function addPhotoFiles(input) {
   if (!isEdit && (!route || route.name !== 'detail')) return;
   const target = isEdit ? (state.noteEdit && state.noteEdit.added) : pendingFor(route.id);
   if (!target) return;
-  const refresh = () => (isEdit ? renderEditPhotos() : renderPendingPhotos(route.id));
+  const refresh = () => (isEdit ? renderEditMedia() : renderPendingMedia(route.id));
 
   for (const file of files) {
     const item = { tmpId: uuid(), busy: true };
@@ -734,31 +786,110 @@ async function addPhotoFiles(input) {
   }
 }
 
-function photoGrid(note) {
-  const ids = photosOf(note.id);
-  if (!ids.length) return '';
-  return `<div class="photos">${ids.map((pid, i) => `
-    <button type="button" class="photo" data-action="view-photo" data-index="${i}" aria-label="Foto ${i + 1} vergrößern">
-      <img data-thumb="${esc(pid)}" alt="">
-    </button>`).join('')}</div>`;
+/* Kompakter Streifen unter einer Notiz: max. 4 Kacheln, sonst 3 + „+N“. */
+const STRIP_MAX = 4;
+function mediaStrip(note) {
+  const list = mediaOf(note.id);
+  if (!list.length) return '';
+  const expanded = list.length <= STRIP_MAX || state.expandedNotes.has(note.id);
+  const visible = expanded ? list : list.slice(0, STRIP_MAX - 1);
+  const more = expanded ? '' : `
+    <button type="button" class="photo more" data-action="expand-media" aria-label="Alle ${list.length} Dateien zeigen">
+      +${list.length - visible.length}</button>`;
+  return `<div class="photos strip">${visible.map((m, i) => mediaTile(m, i, 'note')).join('')}${more}</div>`;
 }
 
-function renderNotes(addressId) {
-  const box = $('#notes');
+/* ---------- Akkordeon: Abschnitte einer Adresse ---------- */
+
+const SECTION_DEFAULTS = { pinned: true, notes: true, photos: false, videos: false };
+
+function sectionStates() {
+  try { return JSON.parse(localStorage.getItem('tn-sections') || '{}'); } catch (_) { return {}; }
+}
+
+function isSectionOpen(addressId, key) {
+  const s = sectionStates()[addressId];
+  return s && key in s ? s[key] : SECTION_DEFAULTS[key];
+}
+
+function saveSectionOpen(addressId, key, open) {
+  const all = sectionStates();
+  all[addressId] = { ...all[addressId], [key]: open };
+  localStorage.setItem('tn-sections', JSON.stringify(all));
+}
+
+function forgetSectionStates(addressId) {
+  const all = sectionStates();
+  delete all[addressId];
+  localStorage.setItem('tn-sections', JSON.stringify(all));
+}
+
+function renderSections(addressId) {
+  const box = $('#sections');
   if (!box) return;
   const notes = notesOf(addressId).slice().sort((x, y) => ts(y.createdAt) - ts(x.createdAt));
   const pinned = notes.filter((n) => n.pinned);
   const others = notes.filter((n) => !n.pinned);
+  const photos = mediaOfAddress(addressId, 'photo');
+  const videos = mediaOfAddress(addressId, 'video');
 
   if (notes.length === 0) {
     box.innerHTML = '<p class="empty">Noch keine Notizen zu dieser Adresse.</p>';
     return;
   }
-  box.innerHTML = `
-    ${pinned.length ? `<h2 class="section-title">Angepinnt</h2>${pinned.map(noteHtml).join('')}` : ''}
-    ${others.length ? `<h2 class="section-title">Notizen <span class="muted">(${others.length})</span></h2>${others.map(noteHtml).join('')}` : ''}`;
-  hydrateThumbs(box);
-  renderEditPhotos();
+  const section = (key, title, count, body) => `
+    <details class="section" data-section="${key}"${isSectionOpen(addressId, key) ? ' open' : ''}>
+      <summary>
+        <span class="section-name">${title}</span>
+        <span class="section-count">${count}</span>
+        <span class="section-chevron">${ICON.chevron}</span>
+      </summary>
+      <div class="section-body">${body}</div>
+    </details>`;
+  const grid = (list, scope) => `<div class="photos">${list.map((m, i) => mediaTile(m, i, scope)).join('')}</div>`;
+
+  box.innerHTML = [
+    pinned.length ? section('pinned', 'Angepinnt', pinned.length, pinned.map(noteHtml).join('')) : '',
+    others.length ? section('notes', 'Notizen', others.length, others.map(noteHtml).join('')) : '',
+    photos.length ? section('photos', 'Fotos', photos.length, grid(photos, 'photos')) : '',
+    videos.length ? section('videos', 'Videos', videos.length, grid(videos, 'videos')) : '',
+  ].join('');
+
+  // Vorschaubilder nur für offene Abschnitte laden; beim Aufklappen nachladen.
+  for (const d of box.querySelectorAll('details.section')) {
+    if (d.open) hydrateThumbs(d);
+    d.addEventListener('toggle', () => {
+      saveSectionOpen(addressId, d.dataset.section, d.open);
+      if (d.open) hydrateThumbs(d);
+    });
+  }
+  renderEditMedia();
+}
+
+/* Vollbild für eine Liste von Medien öffnen – mit Datum/Notiz als Beschriftung. */
+function openMediaViewer(items, start, withNoteLink) {
+  Viewer.open(items, start, {
+    caption: (item) => {
+      const n = state.notes.get(item.noteId);
+      if (!n) return '';
+      const firstLine = (n.text || '').split('\n')[0];
+      const text = firstLine.length > 60 ? `${firstLine.slice(0, 60)} …` : firstLine;
+      return [formatDateTime(n.createdAt), text].filter(Boolean).join(' · ');
+    },
+    onGoToNote: withNoteLink ? (item) => showNote(item.noteId) : null,
+  });
+}
+
+/* Zur Notiz springen: Abschnitt aufklappen, hinscrollen, kurz hervorheben. */
+function showNote(noteId) {
+  const el = $(`.note[data-id="${CSS.escape(noteId)}"]`);
+  if (!el) return;
+  const details = el.closest('details');
+  if (details && !details.open) details.open = true;
+  el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  el.classList.remove('flash');
+  void el.offsetWidth; // Animation neu starten
+  el.classList.add('flash');
 }
 
 function noteHtml(n) {
@@ -785,7 +916,7 @@ function noteHtml(n) {
             <button type="button" class="btn secondary" data-action="cancel-edit">Abbrechen</button>
             <button type="submit" class="btn primary">Speichern</button>
           </div>
-        </form>` : `${n.text ? `<div class="note-text">${esc(n.text)}</div>` : ''}${photoGrid(n)}`}
+        </form>` : `${n.text ? `<div class="note-text">${esc(n.text)}</div>` : ''}${mediaStrip(n)}`}
     </article>`;
 }
 
@@ -918,8 +1049,8 @@ function renderSettings() {
         <p>Alle Daten liegen nur auf diesem Gerät. Sichere sie regelmäßig als Datei
           (z. B. per „Teilen“ an dich selbst mailen oder in Google Drive / iCloud ablegen).</p>
         <p class="stat">Bestand: <strong>${state.addresses.size}</strong> Adressen,
-          <strong>${state.notes.size}</strong> Notizen, <strong>${totalPhotoCount()}</strong> Fotos</p>
-        ${totalPhotoCount() ? '<p class="muted small">Die Sicherung enthält auch alle Fotos und kann deshalb einige MB groß sein.</p>' : ''}
+          <strong>${state.notes.size}</strong> Notizen, <strong>${totalMediaCount('photo')}</strong> Fotos, <strong>${totalMediaCount('video')}</strong> Videos</p>
+        ${totalMediaCount() ? '<p class="muted small">Die Sicherung enthält auch alle Fotos und Videos und kann deshalb einige MB groß sein.</p>' : ''}
         <p class="stat">Letzte Sicherung: <strong>${last ? `${formatDate(last)} (${relativeDays(last)})` : 'noch nie'}</strong></p>
         <div class="actions">
           <button class="btn primary" data-action="export">Exportieren (Datei speichern)</button>
@@ -1011,8 +1142,10 @@ async function buildExport() {
       id: p.id,
       noteId: p.noteId,
       addressId: p.addressId,
+      kind: p.kind || 'photo',
       width: p.width,
       height: p.height,
+      duration: p.duration || undefined,
       createdAt: p.createdAt,
       image: await blobToDataUrl(p.blob),
       thumb: p.thumb ? await blobToDataUrl(p.thumb) : undefined,
@@ -1170,10 +1303,12 @@ function validateBackup(data) {
       id: pid,
       noteId: id(p.noteId, what),
       addressId: str(p.addressId, what),
+      kind: p.kind === 'video' ? 'video' : 'photo',
       blob,
       thumb,
       width: Number(p.width) || 0,
       height: Number(p.height) || 0,
+      duration: Number(p.duration) || 0,
       createdAt: date(p.createdAt, what),
     });
   });
@@ -1215,7 +1350,7 @@ async function importFile(file, mode) {
     toNotes = backup.notes.filter((n) => ids.has(n.addressId));
     for (const n of toNotes) noteAddress.set(n.id, n.addressId);
     toPhotos = backup.photos.filter((p) => noteAddress.has(p.noteId));
-    message = `${fileInfo}\nAlle aktuellen Daten (${state.addresses.size} Adressen, ${state.notes.size} Notizen, ${totalPhotoCount()} Fotos) werden GELÖSCHT und durch die Sicherung ersetzt.`;
+    message = `${fileInfo}\nAlle aktuellen Daten (${state.addresses.size} Adressen, ${state.notes.size} Notizen, ${totalMediaCount('photo')} Fotos, ${totalMediaCount('video')} Videos) werden GELÖSCHT und durch die Sicherung ersetzt.`;
   } else {
     const ids = new Set([...state.addresses.keys(), ...backup.addresses.map((a) => a.id)]);
     const isNewer = (map) => (rec) => { const ex = map.get(rec.id); return !ex || ts(rec.updatedAt) > ts(ex.updatedAt); };
@@ -1224,7 +1359,7 @@ async function importFile(file, mode) {
     toNotes = validNotes.filter(isNewer(state.notes));
     for (const n of state.notes.values()) noteAddress.set(n.id, n.addressId);
     for (const n of validNotes) if (!noteAddress.has(n.id)) noteAddress.set(n.id, n.addressId);
-    const existingPhotos = new Set([...state.photosByNote.values()].flat());
+    const existingPhotos = new Set([...state.mediaByNote.values()].flat().map((m) => m.id));
     toPhotos = backup.photos.filter((p) => !existingPhotos.has(p.id) && noteAddress.has(p.noteId));
     const newA = toAddresses.filter((a) => !state.addresses.has(a.id)).length;
     const newN = toNotes.filter((n) => !state.notes.has(n.id)).length;
@@ -1254,7 +1389,7 @@ async function importFile(file, mode) {
     showError(new Error(`Import fehlgeschlagen, es wurde nichts verändert. (${err.message})`));
     return false;
   }
-  forgetAllPhotoUrls();
+  forgetAllMediaUrls();
   await loadAll();
   toast(mode === 'replace' ? 'Daten ersetzt'
     : `Import fertig: ${toAddresses.length} Adressen, ${toNotes.length} Notizen, ${toPhotos.length} Fotos übernommen`);
@@ -1269,64 +1404,66 @@ async function saveAddress(address) {
   reindex();
 }
 
-/* Vorgemerkte Fotos (aus processImage) in Datenbank-Datensätze umwandeln. */
-function toPhotoRecords(pending, note) {
+/* Vorgemerkte Dateien (Fotos aus processImage, Videos aus Kamera/Galerie) in Datensätze umwandeln. */
+function toMediaRecords(pending, note) {
   return pending.map((p) => ({
-    id: newPhotoId(),
+    id: newMediaId(),
     noteId: note.id,
     addressId: note.addressId,
+    kind: p.kind === 'video' ? 'video' : 'photo',
     blob: p.blob,
     thumb: p.thumb,
     width: p.width,
     height: p.height,
+    duration: p.duration || 0,
     createdAt: nowIso(),
     previewUrl: p.url, // nur für den Speicher-Cache, wird vor dem Schreiben entfernt
   }));
 }
 
-function storePhotoRecords(records) {
+function storeMediaRecords(records) {
   return records.map(({ previewUrl, ...rec }) => rec);
 }
 
-function addPhotosToState(noteId, records) {
+function addMediaToState(noteId, records) {
   if (!records.length) return;
-  const list = state.photosByNote.get(noteId) || [];
+  const list = state.mediaByNote.get(noteId) || [];
   for (const r of records) {
-    list.push(r.id);
-    if (r.previewUrl) rememberThumbUrl(r.id, r.previewUrl); // Vorschau weiterverwenden
+    list.push({ id: r.id, kind: r.kind });
+    if (r.previewUrl) rememberThumbUrl(r.id, r.previewUrl, r.duration); // Vorschau weiterverwenden
   }
-  list.sort();
-  state.photosByNote.set(noteId, list);
+  list.sort(byMediaId);
+  state.mediaByNote.set(noteId, list);
 }
 
 async function createNote(addressId, text, pinned, pending = []) {
   const now = nowIso();
   const note = { id: uuid(), addressId, text, pinned: Boolean(pinned), createdAt: now, updatedAt: now };
-  const records = toPhotoRecords(pending, note);
-  await DB.saveNote(note, storePhotoRecords(records));
+  const records = toMediaRecords(pending, note);
+  await DB.saveNote(note, storeMediaRecords(records));
   state.notes.set(note.id, note);
-  addPhotosToState(note.id, records);
+  addMediaToState(note.id, records);
   reindex();
 }
 
 async function updateNote(note, changes, pending = [], removeIds = []) {
   const updated = { ...note, ...changes, updatedAt: nowIso() };
-  const records = toPhotoRecords(pending, updated);
-  await DB.saveNote(updated, storePhotoRecords(records), removeIds);
+  const records = toMediaRecords(pending, updated);
+  await DB.saveNote(updated, storeMediaRecords(records), removeIds);
   state.notes.set(updated.id, updated);
   if (removeIds.length) {
     const remove = new Set(removeIds);
-    state.photosByNote.set(note.id, photosOf(note.id).filter((pid) => !remove.has(pid)));
-    forgetPhotoUrls(removeIds);
+    state.mediaByNote.set(note.id, mediaOf(note.id).filter((m) => !remove.has(m.id)));
+    forgetMediaUrls(removeIds);
   }
-  addPhotosToState(note.id, records);
+  addMediaToState(note.id, records);
   reindex();
 }
 
 async function deleteNote(id) {
   await DB.deleteNoteCascade(id);
-  forgetPhotoUrls(photosOf(id));
-  state.photosByNote.delete(id);
+  forgetMediaUrls(mediaIdsOf(id));
+  state.mediaByNote.delete(id);
   state.notes.delete(id);
   reindex();
 }
@@ -1335,13 +1472,14 @@ async function deleteAddress(id) {
   await DB.deleteAddressCascade(id);
   state.addresses.delete(id);
   for (const n of notesOf(id)) {
-    forgetPhotoUrls(photosOf(n.id));
-    state.photosByNote.delete(n.id);
+    forgetMediaUrls(mediaIdsOf(n.id));
+    state.mediaByNote.delete(n.id);
     state.notes.delete(n.id);
   }
   revokePending(pendingFor(id));
-  state.pendingPhotos.delete(id);
+  state.pendingMedia.delete(id);
   sessionStorage.removeItem(`tn-draft-${id}`);
+  forgetSectionStates(id);
   reindex();
 }
 
@@ -1370,13 +1508,27 @@ document.addEventListener('click', async (e) => {
       case 'pin-note':
         if (!note) return;
         await updateNote(note, { pinned: !note.pinned });
-        renderNotes(note.addressId);
+        renderSections(note.addressId);
         toast(note.pinned ? 'Notiz gelöst' : 'Notiz angepinnt');
         break;
 
-      case 'view-photo':
+      case 'view-media': {
+        const scope = el.dataset.scope;
+        const index = Number(el.dataset.index) || 0;
+        if (scope === 'note') {
+          if (!note) return;
+          openMediaViewer(mediaOf(note.id).map((m) => ({ ...m, noteId: note.id })), index, false);
+        } else if (currentRoute && currentRoute.name === 'detail') {
+          openMediaViewer(mediaOfAddress(currentRoute.id, scope === 'videos' ? 'video' : 'photo'), index, true);
+        }
+        break;
+      }
+
+      case 'expand-media':
         if (!note) return;
-        Viewer.open(photosOf(note.id), Number(el.dataset.index) || 0);
+        state.expandedNotes.add(note.id);
+        el.closest('.photos').outerHTML = mediaStrip(note);
+        hydrateThumbs(noteEl);
         break;
 
       case 'toggle-remove-photo': {
@@ -1384,7 +1536,7 @@ document.addEventListener('click', async (e) => {
         if (!edit) return;
         const pid = el.dataset.photo;
         if (edit.removed.has(pid)) edit.removed.delete(pid); else edit.removed.add(pid);
-        renderEditPhotos();
+        renderEditMedia();
         break;
       }
 
@@ -1395,7 +1547,7 @@ document.addEventListener('click', async (e) => {
         if (!list) return;
         const i = list.findIndex((p) => p.tmpId === el.dataset.tmp);
         if (i !== -1) revokePending(list.splice(i, 1));
-        if (el.closest('.note-edit')) renderEditPhotos(); else renderPendingPhotos(currentRoute.id);
+        if (el.closest('.note-edit')) renderEditMedia(); else renderPendingMedia(currentRoute.id);
         break;
       }
 
@@ -1403,7 +1555,7 @@ document.addEventListener('click', async (e) => {
         if (!note) return;
         endNoteEdit();
         state.noteEdit = { id: note.id, removed: new Set(), added: [] };
-        renderNotes(note.addressId);
+        renderSections(note.addressId);
         const ta = $(`.note[data-id="${CSS.escape(note.id)}"] textarea`);
         if (ta) {
           autoGrow(ta);
@@ -1418,16 +1570,17 @@ document.addEventListener('click', async (e) => {
       case 'cancel-edit':
         if (!note) return;
         endNoteEdit();
-        renderNotes(note.addressId);
+        renderSections(note.addressId);
         break;
 
       case 'delete-note': {
         if (!note) return;
-        const photoCount = photosOf(note.id).length;
+        const media = mediaOf(note.id);
+        const label = mediaLabel(media.filter((m) => m.kind === 'photo').length, media.filter((m) => m.kind === 'video').length);
         const preview = note.text.length > 120 ? `${note.text.slice(0, 120)} …` : note.text;
         const ok = await ask({
           title: 'Notiz löschen?',
-          message: [preview, photoCount ? `Dabei werden auch ${plural(photoCount, 'Foto', 'Fotos')} gelöscht.` : '']
+          message: [preview, label ? `Dabei werden auch ${label} gelöscht.` : '']
             .filter(Boolean).join('\n'),
           buttons: [
             { label: 'Abbrechen', value: false, kind: 'secondary' },
@@ -1436,7 +1589,7 @@ document.addEventListener('click', async (e) => {
         });
         if (!ok) return;
         await deleteNote(note.id);
-        renderNotes(note.addressId);
+        renderSections(note.addressId);
         toast('Notiz gelöscht');
         break;
       }
@@ -1445,11 +1598,11 @@ document.addEventListener('click', async (e) => {
         const a = state.addresses.get(el.dataset.id);
         if (!a) return;
         const count = notesOf(a.id).length;
-        const photoCount = photoCountOfAddress(a.id);
+        const label = mediaLabel(mediaCountOfAddress(a.id, 'photo'), mediaCountOfAddress(a.id, 'video'));
         const ok = await ask({
           title: 'Adresse endgültig löschen?',
           message: `„${addressTitle(a)}“ und ${count === 1 ? 'die zugehörige Notiz' : `alle ${count} zugehörigen Notizen`}`
-            + `${photoCount ? ` mit ${plural(photoCount, 'Foto', 'Fotos')}` : ''} werden unwiderruflich gelöscht.`,
+            + `${label ? ` mit ${label}` : ''} werden unwiderruflich gelöscht.`,
           buttons: [
             { label: 'Abbrechen', value: false, kind: 'secondary' },
             { label: 'Endgültig löschen', value: true, kind: 'danger' },
@@ -1463,7 +1616,7 @@ document.addEventListener('click', async (e) => {
       }
 
       case 'export':
-        if (totalPhotoCount()) toast('Sicherung wird erstellt …');
+        if (totalMediaCount()) toast('Sicherung wird erstellt …');
         await exportDownload();
         renderSettings();
         break;
@@ -1476,7 +1629,7 @@ document.addEventListener('click', async (e) => {
       case 'clear-all': {
         const ok = await ask({
           title: 'Wirklich ALLE Daten löschen?',
-          message: `${state.addresses.size} Adressen, ${state.notes.size} Notizen und ${totalPhotoCount()} Fotos werden auf diesem Gerät unwiderruflich gelöscht.\nOhne Sicherung sind sie verloren.`,
+          message: `${state.addresses.size} Adressen, ${state.notes.size} Notizen, ${totalMediaCount('photo')} Fotos und ${totalMediaCount('video')} Videos werden auf diesem Gerät unwiderruflich gelöscht.\nOhne Sicherung sind sie verloren.`,
           buttons: [
             { label: 'Abbrechen', value: false, kind: 'secondary' },
             { label: 'Alles löschen', value: true, kind: 'danger' },
@@ -1484,9 +1637,9 @@ document.addEventListener('click', async (e) => {
         });
         if (!ok) return;
         await DB.clearData();
-        forgetAllPhotoUrls();
-        for (const list of state.pendingPhotos.values()) revokePending(list);
-        state.pendingPhotos.clear();
+        forgetAllMediaUrls();
+        for (const list of state.pendingMedia.values()) revokePending(list);
+        state.pendingMedia.clear();
         await loadAll();
         toast('Alle Daten gelöscht');
         renderSettings();
@@ -1511,8 +1664,8 @@ async function onSaveNote(e) {
   if (!note || !edit || edit.id !== note.id) return;
   if (edit.added.some((p) => p.busy)) { toast('Bilder werden noch verarbeitet …'); return; }
   const text = form.querySelector('textarea').value.trim();
-  const removeIds = photosOf(note.id).filter((pid) => edit.removed.has(pid));
-  const remaining = photosOf(note.id).length - removeIds.length + edit.added.length;
+  const removeIds = mediaIdsOf(note.id).filter((pid) => edit.removed.has(pid));
+  const remaining = mediaIdsOf(note.id).length - removeIds.length + edit.added.length;
   if (!text && !remaining) { toast('Leere Notiz – zum Entfernen bitte „Löschen“ verwenden.'); return; }
   try {
     if (text !== note.text || removeIds.length || edit.added.length) {
@@ -1520,7 +1673,7 @@ async function onSaveNote(e) {
       edit.added = []; // Vorschau-URLs gehören jetzt dem Foto-Cache
     }
     endNoteEdit();
-    renderNotes(note.addressId);
+    renderSections(note.addressId);
     toast('Notiz gespeichert');
   } catch (err) {
     showError(err);

@@ -3,7 +3,8 @@
  * Stores:
  *   addresses  (keyPath: id)
  *   notes      (keyPath: id, Index "addressId")
- *   photos     (keyPath: id, Indizes "noteId" und "addressId") – Bilder als Blob + Vorschaubild
+ *   photos     (keyPath: id, Indizes "noteId", "addressId", "noteKind") – Medien: Fotos UND Videos
+ *              als Blob + Vorschaubild, Feld kind = 'photo' | 'video' (Name „photos“ historisch)
  *   meta       (keyPath: key) – kleine Einstellungen, z. B. Datum des letzten Exports
  *
  * Alle Operationen einer Funktion laufen in EINER Transaktion. Schlägt etwas fehl,
@@ -12,7 +13,7 @@
 'use strict';
 
 const DB_NAME = 'techniker-notizen';
-const DB_VERSION = 2;      // Version des IndexedDB-Schemas (für Migrationen erhöhen)
+const DB_VERSION = 3;      // Version des IndexedDB-Schemas (für Migrationen erhöhen)
 const SCHEMA_VERSION = 2;  // Version des Datenformats (steht im Export)
 
 const DB = (() => {
@@ -41,6 +42,18 @@ const DB = (() => {
           const photos = db.createObjectStore('photos', { keyPath: 'id' });
           photos.createIndex('noteId', 'noteId', { unique: false });
           photos.createIndex('addressId', 'addressId', { unique: false });
+        }
+        if (oldVersion < 3) {
+          // Medien bekommen einen Typ; vorhandene Einträge sind alle Fotos.
+          const media = req.transaction.objectStore('photos');
+          media.createIndex('noteKind', ['noteId', 'kind'], { unique: false });
+          const cursorReq = media.openCursor();
+          cursorReq.onsuccess = () => {
+            const cursor = cursorReq.result;
+            if (!cursor) return;
+            if (!cursor.value.kind) cursor.update({ ...cursor.value, kind: 'photo' });
+            cursor.continue();
+          };
         }
       };
 
@@ -123,15 +136,15 @@ const DB = (() => {
     });
   }
 
-  /* Liste [noteId, photoId] aller Fotos – ohne die Bilddaten zu laden. */
-  function photoIndex() {
+  /* Liste [noteId, kind, mediaId] aller Medien – ohne die Dateien selbst zu laden. */
+  function mediaIndex() {
     return run('photos', 'readonly', (tx) => {
       const out = [];
-      const req = tx.objectStore('photos').index('noteId').openKeyCursor();
+      const req = tx.objectStore('photos').index('noteKind').openKeyCursor();
       req.onsuccess = () => {
         const cursor = req.result;
         if (cursor) {
-          out.push([cursor.key, cursor.primaryKey]);
+          out.push([cursor.key[0], cursor.key[1], cursor.primaryKey]);
           cursor.continue();
         }
       };
@@ -169,7 +182,7 @@ const DB = (() => {
 
   return {
     open, getAll, get, put, remove,
-    deleteAddressCascade, deleteNoteCascade, saveNote, photoIndex,
+    deleteAddressCascade, deleteNoteCascade, saveNote, mediaIndex,
     writeAll, clearData, getMeta, setMeta,
   };
 })();

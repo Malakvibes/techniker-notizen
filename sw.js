@@ -2,7 +2,7 @@
  *
  * WICHTIG: Nach jeder Änderung an einer App-Datei VERSION erhöhen,
  * sonst bekommen installierte Geräte die neue Version nicht. */
-const VERSION = 'v3';
+const VERSION = 'v4';
 const CACHE = `techniker-notizen-${VERSION}`;
 const FILES = [
   './',

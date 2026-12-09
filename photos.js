@@ -1,4 +1,4 @@
-/* Fotos: verkleinern, Vorschaubilder, Vollbild-Ansicht, Umwandlung für die Sicherung. */
+/* Medien (Fotos + Videos): verkleinern, Vorschaubilder, Vollbild-Ansicht, Umwandlung für die Sicherung. */
 'use strict';
 
 const PHOTO_MAX = 1280;      // längste Kante des gespeicherten Bildes (px) → ca. 100–200 KB pro Foto
@@ -6,9 +6,9 @@ const PHOTO_QUALITY = 0.7;   // JPEG-Qualität
 const THUMB_MAX = 360;       // längste Kante des Vorschaubildes (px)
 const THUMB_QUALITY = 0.7;
 
-/* Foto-IDs sind zeitlich sortierbar → Fotos erscheinen in Aufnahme-Reihenfolge. */
+/* Medien-IDs sind zeitlich sortierbar → Dateien erscheinen in Aufnahme-Reihenfolge. */
 let photoSeq = 0;
-function newPhotoId() {
+function newMediaId() {
   const seq = (photoSeq++ % 1296).toString(36).padStart(2, '0');
   return `p${Date.now().toString(36)}${seq}-${uuid().slice(0, 8)}`;
 }
@@ -69,50 +69,64 @@ async function processImage(file) {
 
 /* ---------- Vorschaubilder (Object-URLs, im Speicher zwischengespeichert) ---------- */
 
-const thumbUrls = new Map(); // photoId → Promise<url|null>
+const thumbCache = new Map(); // mediaId → Promise<{ url, duration } | null>
 
-function thumbUrl(id) {
-  if (!thumbUrls.has(id)) {
-    thumbUrls.set(id, DB.get('photos', id).then((rec) => (rec ? URL.createObjectURL(rec.thumb || rec.blob) : null)));
+function thumbInfo(id) {
+  if (!thumbCache.has(id)) {
+    thumbCache.set(id, DB.get('photos', id).then((rec) => (rec
+      ? { url: URL.createObjectURL(rec.thumb || rec.blob), duration: rec.duration || 0 }
+      : null)));
   }
-  return thumbUrls.get(id);
+  return thumbCache.get(id);
 }
 
-function rememberThumbUrl(id, url) {
-  thumbUrls.set(id, Promise.resolve(url));
+function rememberThumbUrl(id, url, duration = 0) {
+  thumbCache.set(id, Promise.resolve({ url, duration }));
 }
 
-function forgetPhotoUrls(ids) {
+function forgetMediaUrls(ids) {
   for (const id of ids) {
-    const p = thumbUrls.get(id);
-    if (p) p.then((url) => url && URL.revokeObjectURL(url)).catch(() => {});
-    thumbUrls.delete(id);
+    const p = thumbCache.get(id);
+    if (p) p.then((info) => info && URL.revokeObjectURL(info.url)).catch(() => {});
+    thumbCache.delete(id);
   }
 }
 
-function forgetAllPhotoUrls() {
-  forgetPhotoUrls([...thumbUrls.keys()]);
+function forgetAllMediaUrls() {
+  forgetMediaUrls([...thumbCache.keys()]);
 }
 
-/* Setzt src für alle <img data-thumb="id"> unterhalb von root. */
+/* Setzt src für alle <img data-thumb="id"> (und die Videolänge) unterhalb von root. */
 function hydrateThumbs(root) {
   for (const img of root.querySelectorAll('img[data-thumb]:not([src])')) {
-    thumbUrl(img.dataset.thumb)
-      .then((url) => { if (url) img.src = url; else img.closest('.photo')?.classList.add('missing'); })
-      .catch(() => img.closest('.photo')?.classList.add('missing'));
+    const tile = img.closest('.photo');
+    thumbInfo(img.dataset.thumb)
+      .then((info) => {
+        if (!info) { tile?.classList.add('missing'); return; }
+        img.src = info.url;
+        const dur = tile?.querySelector('[data-dur]');
+        if (dur && info.duration) dur.textContent = formatDuration(info.duration);
+      })
+      .catch(() => tile?.classList.add('missing'));
   }
 }
 
-/* ---------- Vollbild-Ansicht ---------- */
+/* ---------- Vollbild-Ansicht (Fotos und Videos) ---------- */
 
 const Viewer = (() => {
   let el;
   let imgEl;
+  let videoEl;
   let countEl;
-  let ids = [];
+  let captionEl;
+  let captionTextEl;
+  let noteBtn;
+  let items = [];      // [{ id, kind, noteId }]
+  let options = {};    // { caption(item) → string, onGoToNote(item) }
   let index = 0;
   let url = null;
   let historyPushed = false;
+  let afterClose = null;
   let startX = null;
   let swiped = false;
 
@@ -120,24 +134,40 @@ const Viewer = (() => {
     if (el) return;
     el = document.getElementById('viewer');
     el.innerHTML = `
-      <div class="viewer-stage"><img class="viewer-img" alt="Foto"></div>
+      <div class="viewer-stage">
+        <img class="viewer-img" alt="Foto">
+        <video class="viewer-video" controls playsinline preload="metadata" hidden></video>
+      </div>
       <div class="viewer-bar">
         <span class="viewer-count" aria-live="polite"></span>
         <button type="button" class="icon-btn viewer-btn" data-viewer="close" aria-label="Schließen">${ICON.close}</button>
       </div>
-      <button type="button" class="icon-btn viewer-btn viewer-nav viewer-prev" data-viewer="prev" aria-label="Vorheriges Foto">${ICON.back}</button>
-      <button type="button" class="icon-btn viewer-btn viewer-nav viewer-next" data-viewer="next" aria-label="Nächstes Foto">${ICON.forward}</button>`;
+      <div class="viewer-caption" hidden>
+        <span class="viewer-caption-text"></span>
+        <button type="button" class="btn small viewer-note-btn" data-viewer="note">Zur Notiz</button>
+      </div>
+      <button type="button" class="icon-btn viewer-btn viewer-nav viewer-prev" data-viewer="prev" aria-label="Vorherige Datei">${ICON.back}</button>
+      <button type="button" class="icon-btn viewer-btn viewer-nav viewer-next" data-viewer="next" aria-label="Nächste Datei">${ICON.forward}</button>`;
     imgEl = el.querySelector('.viewer-img');
+    videoEl = el.querySelector('.viewer-video');
     countEl = el.querySelector('.viewer-count');
+    captionEl = el.querySelector('.viewer-caption');
+    captionTextEl = el.querySelector('.viewer-caption-text');
+    noteBtn = el.querySelector('.viewer-note-btn');
 
     el.addEventListener('click', (e) => {
       const btn = e.target.closest('[data-viewer]');
       if (btn) {
         const a = btn.dataset.viewer;
         if (a === 'close') close();
-        else show(index + (a === 'next' ? 1 : -1));
-      } else if (e.target.closest('.viewer-stage') && !swiped) {
-        el.classList.toggle('chrome-hidden'); // Tipp aufs Bild blendet Leiste/Pfeile aus und ein
+        else if (a === 'note') {
+          const item = items[index];
+          const cb = options.onGoToNote;
+          afterClose = () => cb && cb(item);
+          close();
+        } else show(index + (a === 'next' ? 1 : -1));
+      } else if (e.target === imgEl && !swiped) {
+        el.classList.toggle('chrome-hidden'); // Tipp aufs Bild blendet Leisten/Pfeile aus und ein
       }
       swiped = false;
     });
@@ -145,19 +175,29 @@ const Viewer = (() => {
       if (e.key === 'ArrowRight') show(index + 1);
       if (e.key === 'ArrowLeft') show(index - 1);
     });
-    // Wischen nach links/rechts
-    el.addEventListener('pointerdown', (e) => { if (e.isPrimary) startX = e.clientX; });
+    // Wischen nach links/rechts (nicht auf dem Video – dort bedient man die Zeitleiste)
+    el.addEventListener('pointerdown', (e) => { if (e.isPrimary && e.target !== videoEl) startX = e.clientX; });
     el.addEventListener('pointerup', (e) => {
       if (startX === null || !e.isPrimary) return;
       const dx = e.clientX - startX;
       startX = null;
       swiped = Math.abs(dx) > 20;
-      if (Math.abs(dx) > 60 && ids.length > 1) show(index + (dx < 0 ? 1 : -1));
+      if (Math.abs(dx) > 60 && items.length > 1) show(index + (dx < 0 ? 1 : -1));
     });
     el.addEventListener('close', () => {
+      stopVideo();
       if (url) { URL.revokeObjectURL(url); url = null; }
       imgEl.removeAttribute('src');
-      if (historyPushed) { historyPushed = false; history.back(); }
+      const cb = afterClose;
+      afterClose = null;
+      if (historyPushed) {
+        historyPushed = false;
+        history.back();
+        // erst nach dem Zurückspringen weitermachen, sonst landet der Scroll im falschen Verlauf
+        if (cb) window.addEventListener('popstate', () => setTimeout(cb, 30), { once: true });
+      } else if (cb) {
+        setTimeout(cb, 30);
+      }
     });
     // Zurück-Taste (Android) / Browser-Zurück schließt die Ansicht statt die Seite zu verlassen
     window.addEventListener('popstate', () => {
@@ -165,22 +205,45 @@ const Viewer = (() => {
     });
   }
 
-  async function show(i) {
-    if (!ids.length) return;
-    index = (i + ids.length) % ids.length;
-    const id = ids[index];
-    countEl.textContent = ids.length > 1 ? `${index + 1} / ${ids.length}` : '';
-    el.classList.toggle('single', ids.length < 2);
-    const rec = await DB.get('photos', id);
-    if (ids[index] !== id || !el.open) return; // inzwischen weitergeblättert
-    if (url) URL.revokeObjectURL(url);
-    url = rec ? URL.createObjectURL(rec.blob) : null;
-    if (url) imgEl.src = url; else imgEl.removeAttribute('src');
+  function stopVideo() {
+    videoEl.pause();
+    videoEl.removeAttribute('src');
+    videoEl.load();
   }
 
-  function open(photoIds, start = 0) {
+  async function show(i) {
+    if (!items.length) return;
+    index = (i + items.length) % items.length;
+    const item = items[index];
+    countEl.textContent = items.length > 1 ? `${index + 1} / ${items.length}` : '';
+    el.classList.toggle('single', items.length < 2);
+    const caption = options.caption ? options.caption(item) : '';
+    captionTextEl.textContent = caption;
+    noteBtn.hidden = !options.onGoToNote;
+    captionEl.hidden = !caption && !options.onGoToNote;
+
+    const rec = await DB.get('photos', item.id);
+    if (items[index] !== item || !el.open) return; // inzwischen weitergeblättert
+    stopVideo();
+    if (url) URL.revokeObjectURL(url);
+    url = rec ? URL.createObjectURL(rec.blob) : null;
+    const isVideo = rec && rec.kind === 'video';
+    imgEl.hidden = isVideo;
+    videoEl.hidden = !isVideo;
+    if (!url) { imgEl.removeAttribute('src'); return; }
+    if (isVideo) {
+      imgEl.removeAttribute('src');
+      videoEl.src = url;
+    } else {
+      imgEl.src = url;
+    }
+  }
+
+  /* list: [{ id, kind, noteId }] */
+  function open(list, start = 0, opts = {}) {
     ensure();
-    ids = photoIds.slice();
+    items = list.slice();
+    options = opts;
     el.classList.remove('chrome-hidden');
     if (!el.open) {
       el.showModal();
