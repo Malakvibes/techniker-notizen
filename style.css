@@ -457,6 +457,7 @@ textarea:focus, .field input:focus { border-color: var(--primary); box-shadow: 0
 .photo-pick label { position: relative; cursor: pointer; }
 .photo-pick label:focus-within { outline: 3px solid var(--primary); outline-offset: 2px; }
 .photo-pick .btn { flex: 1 1 0; }
+.photo-pick .pick-wide { flex-basis: 100%; }
 
 /* Vollbild-Ansicht */
 dialog.viewer {
@@ -692,3 +693,106 @@ dialog::backdrop { background: rgba(0, 0, 0, .5); }
 .chip:active { filter: brightness(.94); }
 .chip.selected { background: var(--primary); border-color: var(--primary); color: var(--on-primary); }
 .chip.selected small { color: inherit; opacity: .85; }
+
+/* ---------- Eigene Videokamera ---------- */
+
+dialog.camera {
+  width: 100vw;
+  height: 100vh;
+  height: 100dvh;
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: #000;
+  color: #fff;
+  overflow: hidden;
+}
+dialog.camera::backdrop { background: #000; }
+.cam-preview, .cam-review {
+  position: absolute;
+  top: env(safe-area-inset-top);
+  left: env(safe-area-inset-left);
+  width: calc(100% - env(safe-area-inset-left) - env(safe-area-inset-right));
+  height: calc(100% - env(safe-area-inset-top) - env(safe-area-inset-bottom));
+  object-fit: contain;
+  background: #000;
+}
+.cam-review { height: calc(100% - 96px - env(safe-area-inset-top) - env(safe-area-inset-bottom)); }
+.cam-preview[hidden], .cam-review[hidden] { display: none; }
+.cam-top {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: .5rem;
+  padding: calc(.5rem + env(safe-area-inset-top)) .75rem .5rem;
+  background: linear-gradient(rgba(0, 0, 0, .6), transparent);
+}
+.cam-btn { color: #fff; background: rgba(0, 0, 0, .45); }
+.cam-btn:active { background: rgba(0, 0, 0, .7); }
+.cam-btn[hidden] { display: none; }
+.cam-btn.on { background: #ffd43b; color: #000; }
+.cam-timer {
+  padding: .2rem .7rem;
+  border-radius: 999px;
+  background: rgba(0, 0, 0, .45);
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+}
+.camera.recording .cam-timer { background: #d32f2f; }
+.cam-timer.ending { animation: blink 1s steps(2) infinite; }
+@keyframes blink { 50% { opacity: .4; } }
+.cam-msg {
+  position: absolute;
+  left: 1rem;
+  right: 1rem;
+  top: calc(4rem + env(safe-area-inset-top));
+  margin: 0;
+  padding: .75rem 1rem;
+  border-radius: var(--radius);
+  background: rgba(0, 0, 0, .7);
+  text-align: center;
+}
+.cam-msg[hidden] { display: none; }
+.cam-bottom {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-around;
+  gap: 1rem;
+  padding: 1rem 1rem calc(1.25rem + env(safe-area-inset-bottom));
+  background: linear-gradient(transparent, rgba(0, 0, 0, .6));
+}
+.cam-bottom[hidden] { display: none; }
+.cam-review-bar .btn { flex: 1; }
+.cam-spacer { width: var(--tap); }
+.cam-rec {
+  display: grid;
+  place-items: center;
+  width: 76px;
+  height: 76px;
+  padding: 0;
+  border: 4px solid #fff;
+  border-radius: 50%;
+  background: transparent;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+.cam-rec span {
+  width: 58px;
+  height: 58px;
+  border-radius: 50%;
+  background: #e53935;
+  transition: all .2s;
+}
+.camera.recording .cam-rec span { width: 30px; height: 30px; border-radius: 6px; }
+.cam-rec:disabled { opacity: .4; }

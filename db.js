@@ -14,7 +14,7 @@
 
 const DB_NAME = 'techniker-notizen';
 const DB_VERSION = 3;      // Version des IndexedDB-Schemas (für Migrationen erhöhen)
-const SCHEMA_VERSION = 2;  // Version des Datenformats (steht im Export)
+const SCHEMA_VERSION = 3;  // Version des Datenformats (steht im Export)
 
 const DB = (() => {
   let dbPromise = null;

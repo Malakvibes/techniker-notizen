@@ -1,7 +1,7 @@
 /* Techniker-Notizen – App-Logik (Vanilla JS, kein Build). */
 'use strict';
 
-const APP_VERSION = '1.4.0';
+const APP_VERSION = '1.5.0';
 const BACKUP_WARN_DAYS = 14;
 const MAX_RESULTS = 200;
 
@@ -349,6 +349,9 @@ const ICON = {
   undo: svg('<path d="M3 7v6h6"/><path d="M21 17a9 9 0 0 0-15-6.7L3 13"/>'),
   camera: svg('<path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/>'),
   image: svg('<rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="M21 15l-5-5L5 21"/>'),
+  video: svg('<rect x="2" y="6" width="14" height="12" rx="2"/><path d="M16 10l6-3v10l-6-3z"/>'),
+  flash: svg('<path d="M13 2L4 14h7l-1 8 9-12h-7z"/>'),
+  switchCam: svg('<path d="M20 7h-3l-2-3H9L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2z"/><path d="M9 13.5a3 3 0 0 1 5.2-2"/><path d="M15 12.5a3 3 0 0 1-5.2 2"/><path d="M14.5 9.5v2h-2M9.5 16.5v-2h2"/>'),
 };
 
 /* ---------- Dialog & Toast ---------- */
@@ -678,8 +681,9 @@ function photoPickers() {
     <div class="photo-pick">
       <label class="btn secondary small">${ICON.camera}<span>Foto aufnehmen</span>
         <input type="file" accept="image/*" capture="environment" class="sr-only" data-photo-input></label>
-      <label class="btn secondary small">${ICON.image}<span>Bild hinzufügen</span>
-        <input type="file" accept="image/*" multiple class="sr-only" data-photo-input></label>
+      <button type="button" class="btn secondary small" data-action="record-video">${ICON.video}<span>Video aufnehmen</span></button>
+      <label class="btn secondary small pick-wide">${ICON.image}<span>Aus Galerie (Fotos und Videos)</span>
+        <input type="file" accept="image/*,video/*" multiple class="sr-only" data-photo-input></label>
     </div>`;
 }
 
@@ -759,32 +763,69 @@ function endNoteEdit() {
   state.noteEdit = null;
 }
 
-/* Ausgewählte Bilder verkleinern und als „neu“ vormerken. */
+/* Wohin kommen neue Dateien? Formular „Neue Notiz“ oder die gerade bearbeitete Notiz. */
+function mediaTarget(fromEl) {
+  const form = fromEl.closest('form');
+  const isEdit = form && form.classList.contains('note-edit');
+  const route = currentRoute;
+  if (!isEdit && (!route || route.name !== 'detail')) return null;
+  const list = isEdit ? (state.noteEdit && state.noteEdit.added) : pendingFor(route.id);
+  if (!list) return null;
+  return { list, refresh: () => (isEdit ? renderEditMedia() : renderPendingMedia(route.id)) };
+}
+
+const VIDEO_EXT = /\.(mp4|m4v|mov|webm|3gp|3g2|mkv|avi)$/i;
+const isVideoFile = (file) => (file.type ? file.type.startsWith('video/') : VIDEO_EXT.test(file.name || ''));
+
+/* Eine Datei verarbeiten (Foto verkleinern bzw. Video-Vorschau) und als „neu“ vormerken. */
+async function addPendingMedia(target, work) {
+  const item = { tmpId: uuid(), busy: true };
+  target.list.push(item);
+  target.refresh();
+  try {
+    Object.assign(item, await work(), { busy: false });
+    item.url = URL.createObjectURL(item.thumb);
+  } catch (err) {
+    target.list.splice(target.list.indexOf(item), 1);
+    showError(err);
+  }
+  target.refresh();
+}
+
+/* Ausgewählte Fotos/Videos verarbeiten und als „neu“ vormerken. */
 async function addPhotoFiles(input) {
   const files = [...input.files];
   input.value = '';
   if (!files.length) return;
-  const form = input.closest('form');
-  const isEdit = form && form.classList.contains('note-edit');
-  const route = currentRoute;
-  if (!isEdit && (!route || route.name !== 'detail')) return;
-  const target = isEdit ? (state.noteEdit && state.noteEdit.added) : pendingFor(route.id);
+  const target = mediaTarget(input);
   if (!target) return;
-  const refresh = () => (isEdit ? renderEditMedia() : renderPendingMedia(route.id));
-
   for (const file of files) {
-    const item = { tmpId: uuid(), busy: true };
-    target.push(item);
-    refresh();
-    try {
-      Object.assign(item, await processImage(file), { busy: false });
-      item.url = URL.createObjectURL(item.thumb);
-    } catch (err) {
-      target.splice(target.indexOf(item), 1);
-      showError(err);
+    if (isVideoFile(file)) {
+      if (file.size > VIDEO_WARN_BYTES) {
+        const ok = await ask({
+          title: 'Großes Video',
+          message: `„${file.name}“ ist ${formatSize(file.size)} groß. Es belegt viel Speicher auf dem Gerät und macht die Sicherung entsprechend größer.\nTipp: Mit „Video aufnehmen“ in der App werden Videos deutlich kleiner.`,
+          buttons: [
+            { label: 'Nicht hinzufügen', value: false, kind: 'secondary' },
+            { label: 'Trotzdem hinzufügen', value: true, kind: 'primary' },
+          ],
+        });
+        if (!ok) continue;
+      }
+      await addPendingMedia(target, () => processVideo(file));
+    } else {
+      await addPendingMedia(target, async () => ({ kind: 'photo', ...(await processImage(file)) }));
     }
-    refresh();
   }
+}
+
+/* Video mit der eigenen Kamera aufnehmen. */
+async function recordVideo(btn) {
+  const target = mediaTarget(btn);
+  if (!target) return;
+  const rec = await Camera.open();
+  if (!rec) return;
+  await addPendingMedia(target, () => processVideo(rec.blob, rec));
 }
 
 /* Kompakter Streifen unter einer Notiz: max. 4 Kacheln, sonst 3 + „+N“. */
@@ -1301,10 +1342,10 @@ function renderSettings() {
           (z. B. per „Teilen“ an dich selbst mailen oder in Google Drive / iCloud ablegen).</p>
         <p class="stat">Bestand: <strong>${state.addresses.size}</strong> Adressen,
           <strong>${state.notes.size}</strong> Notizen, <strong>${totalMediaCount('photo')}</strong> Fotos, <strong>${totalMediaCount('video')}</strong> Videos</p>
-        ${totalMediaCount() ? '<p class="muted small">Die Sicherung enthält auch alle Fotos und Videos und kann deshalb einige MB groß sein.</p>' : ''}
+        ${totalMediaCount() ? '<p class="muted small">Die Sicherung ist eine ZIP-Datei mit allen Fotos und Videos. Videos kann man beim Speichern weglassen.</p>' : ''}
         <p class="stat">Letzte Sicherung: <strong>${last ? `${formatDate(last)} (${relativeDays(last)})` : 'noch nie'}</strong></p>
         <div class="actions">
-          <button class="btn primary" data-action="export">Exportieren (Datei speichern)</button>
+          <button class="btn primary" data-action="export">Sicherung speichern (ZIP)</button>
           ${canShare ? '<button class="btn secondary" data-action="share">Teilen / senden …</button>' : ''}
         </div>
       </section>
@@ -1312,8 +1353,8 @@ function renderSettings() {
       <section class="card">
         <h2>Sicherung einspielen</h2>
         <form id="import-form">
-          <label class="field"><span>Backup-Datei (.json)</span>
-            <input type="file" name="file" accept=".json,application/json"></label>
+          <label class="field"><span>Sicherungsdatei (.zip, ältere auch .json)</span>
+            <input type="file" name="file" accept=".zip,.json,application/zip,application/x-zip-compressed,application/json"></label>
           <fieldset class="choices">
             <legend>Wie importieren?</legend>
             <label class="choice"><input type="radio" name="mode" value="merge" checked>
@@ -1387,39 +1428,68 @@ async function updateStorageInfo() {
 
 /* ---------- Export / Import ---------- */
 
-/* Sicherung als JSON. Fotos stehen als Base64-Data-URL drin, damit eine einzige Datei reicht.
- * Die Datei wird stückweise zusammengesetzt, statt einen riesigen String zu bauen. */
-async function buildExport() {
+/* Sicherung als ZIP:
+ *   backup.json         Adressen, Notizen, Liste der Medien (schemaVersion 3)
+ *   media/<id>.jpg|mp4  Fotos und Videos unverändert
+ *   thumbs/<id>.jpg     Vorschaubilder
+ * Videos lassen sich weglassen, damit die Datei klein bleibt. */
+const MEDIA_EXT = { 'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp', 'video/mp4': 'mp4', 'video/webm': 'webm', 'video/quicktime': 'mov', 'video/3gpp': '3gp', 'video/x-matroska': 'mkv' };
+
+async function buildExport({ videos = true } = {}) {
+  const all = await DB.getAll('photos');
+  const media = all.filter((m) => videos || m.kind !== 'video');
+  const entries = [];
+  const list = media.map((m) => {
+    const type = m.blob.type || (m.kind === 'video' ? 'video/mp4' : 'image/jpeg');
+    const file = `media/${m.id}.${MEDIA_EXT[type] || 'bin'}`;
+    const thumbFile = m.thumb ? `thumbs/${m.id}.jpg` : undefined;
+    entries.push({ name: file, data: m.blob });
+    if (thumbFile) entries.push({ name: thumbFile, data: m.thumb });
+    return {
+      id: m.id,
+      noteId: m.noteId,
+      addressId: m.addressId,
+      kind: m.kind || 'photo',
+      type,
+      width: m.width,
+      height: m.height,
+      duration: m.duration || undefined,
+      createdAt: m.createdAt,
+      file,
+      thumbFile,
+    };
+  });
   const data = {
     app: 'techniker-notizen',
     schemaVersion: SCHEMA_VERSION,
     exportedAt: nowIso(),
+    withoutVideos: !videos && all.some((m) => m.kind === 'video') ? true : undefined,
     addresses: [...state.addresses.values()],
     notes: [...state.notes.values()],
+    media: list,
   };
-  const json = JSON.stringify(data, null, 2); // endet mit "\n}"
-  const parts = [json.slice(0, -2), ',\n  "photos": ['];
-  const photos = await DB.getAll('photos');
-  for (let i = 0; i < photos.length; i++) {
-    const p = photos[i];
-    const entry = {
-      id: p.id,
-      noteId: p.noteId,
-      addressId: p.addressId,
-      kind: p.kind || 'photo',
-      width: p.width,
-      height: p.height,
-      duration: p.duration || undefined,
-      createdAt: p.createdAt,
-      image: await blobToDataUrl(p.blob),
-      thumb: p.thumb ? await blobToDataUrl(p.thumb) : undefined,
-    };
-    parts.push(`${i ? ',' : ''}\n    ${JSON.stringify(entry)}`);
-  }
-  parts.push(photos.length ? '\n  ]\n}\n' : ']\n}\n');
-  const name = `techniker-notizen-${localDateStamp()}.json`;
-  const blob = new Blob(parts, { type: 'application/json' });
-  return { name, blob };
+  entries.unshift({ name: 'backup.json', data: JSON.stringify(data, null, 2) });
+  const blob = await Zip.create(entries);
+  return { name: `techniker-notizen-${localDateStamp()}.zip`, blob };
+}
+
+/* Gibt es Videos, fragen: mit oder ohne Videos sichern? → { videos } oder null (abgebrochen) */
+async function exportOptions() {
+  const all = await DB.getAll('photos');
+  const videoBytes = all.filter((m) => m.kind === 'video').reduce((s, m) => s + m.blob.size, 0);
+  if (!videoBytes) return { videos: true };
+  const rest = all.filter((m) => m.kind !== 'video').reduce((s, m) => s + m.blob.size + (m.thumb ? m.thumb.size : 0), 0) + 50 * 1024;
+  const choice = await ask({
+    title: 'Videos mitsichern?',
+    message: `Mit Videos wird die Sicherung ca. ${formatSize(rest + videoBytes)} groß, ohne Videos ca. ${formatSize(rest)}.\nOhne Videos bleiben die Videos nur auf diesem Gerät.`,
+    buttons: [
+      { label: 'Abbrechen', value: null, kind: 'secondary' },
+      { label: 'Ohne Videos', value: 'without', kind: 'secondary' },
+      { label: 'Mit Videos', value: 'with', kind: 'primary' },
+    ],
+  });
+  if (!choice) return null;
+  return { videos: choice === 'with' };
 }
 
 function formatSize(bytes) {
@@ -1429,7 +1499,7 @@ function formatSize(bytes) {
 function shareSupported() {
   try {
     return Boolean(navigator.canShare && navigator.canShare({
-      files: [new File(['{}'], 'test.json', { type: 'application/json' })],
+      files: [new File(['PK'], 'test.zip', { type: 'application/zip' })],
     }));
   } catch (_) {
     return false;
@@ -1443,7 +1513,10 @@ async function markExported() {
 }
 
 async function exportDownload() {
-  const { name, blob } = await buildExport();
+  const opts = await exportOptions();
+  if (!opts) return;
+  if (totalMediaCount()) toast('Sicherung wird erstellt …');
+  const { name, blob } = await buildExport(opts);
   const url = URL.createObjectURL(blob);
   const link = document.createElement('a');
   link.href = url;
@@ -1457,8 +1530,11 @@ async function exportDownload() {
 }
 
 async function exportShare() {
-  const { name, blob } = await buildExport();
-  const file = new File([blob], name, { type: 'application/json' });
+  const opts = await exportOptions();
+  if (!opts) return;
+  if (totalMediaCount()) toast('Sicherung wird erstellt …');
+  const { name, blob } = await buildExport(opts);
+  const file = new File([blob], name, { type: 'application/zip' });
   const share = async () => {
     await navigator.share({ files: [file], title: 'Techniker-Notizen Sicherung' });
     await markExported();
@@ -1554,21 +1630,29 @@ function validateBackup(data) {
     });
   });
 
-  // Fotos (ab schemaVersion 2, optional). Fotos werden nie geändert → bei doppelter ID zählt die erste.
-  if (data.photos !== undefined && !Array.isArray(data.photos)) throw new Error('Die Fotos in der Datei sind ungültig.');
+  // Medien: schemaVersion 3 „media“ (Dateien aus der ZIP), schemaVersion 2 „photos“ (Base64 im JSON).
+  // Medien werden nie geändert → bei doppelter ID zählt die erste.
+  const rawMedia = data.media !== undefined ? data.media : data.photos;
+  if (rawMedia !== undefined && !Array.isArray(rawMedia)) throw new Error('Die Fotos/Videos in der Datei sind ungültig.');
   const photos = new Map();
-  (data.photos || []).forEach((raw, i) => {
-    const what = `Foto Nr. ${i + 1}`;
+  (rawMedia || []).forEach((raw, i) => {
+    const what = `Datei Nr. ${i + 1}`;
     const p = obj(raw, what);
     const pid = id(p.id, what);
     if (photos.has(pid)) return;
     let blob;
     let thumb;
-    try {
-      blob = dataUrlToBlob(p.image);
-      thumb = p.thumb ? dataUrlToBlob(p.thumb) : blob;
-    } catch (_) {
-      throw new Error(`${what}: Bilddaten sind beschädigt.`);
+    if (p.blobData instanceof Blob) {
+      blob = p.blobData;
+      thumb = p.thumbData instanceof Blob ? p.thumbData : (p.kind === 'video' ? null : blob);
+      if (!thumb) throw new Error(`${what}: Vorschaubild fehlt.`);
+    } else {
+      try {
+        blob = dataUrlToBlob(p.image);
+        thumb = p.thumb ? dataUrlToBlob(p.thumb) : blob;
+      } catch (_) {
+        throw new Error(`${what}: Bilddaten sind beschädigt.`);
+      }
     }
     photos.set(pid, {
       id: pid,
@@ -1589,15 +1673,41 @@ function validateBackup(data) {
     notes: [...notes.values()],
     photos: [...photos.values()],
     exportedAt: data.exportedAt,
+    withoutVideos: data.withoutVideos === true,
   };
+}
+
+/* ZIP-Sicherung öffnen: backup.json lesen und die Mediendateien als Blobs anhängen. */
+async function readZipBackup(file) {
+  const files = await Zip.read(file);
+  const json = files.get('backup.json');
+  if (!json) throw new Error('In der ZIP-Datei fehlt backup.json – ist das eine Sicherung dieser App?');
+  let data;
+  try { data = JSON.parse(await (await json.blob()).text()); } catch (_) { throw new Error('backup.json in der ZIP-Datei ist beschädigt.'); }
+  if (data && Array.isArray(data.media)) {
+    for (const m of data.media) {
+      if (!m || typeof m !== 'object') continue;
+      const type = typeof m.type === 'string' ? m.type : '';
+      const f = typeof m.file === 'string' && files.get(m.file);
+      if (!f) throw new Error(`Datei ${m.file || '?'} fehlt in der Sicherung.`);
+      m.blobData = await f.blob(type);
+      const t = typeof m.thumbFile === 'string' && files.get(m.thumbFile);
+      if (t) m.thumbData = await t.blob('image/jpeg');
+    }
+  }
+  return data;
 }
 
 async function importFile(file, mode) {
   let backup;
   try {
-    const text = await file.text();
     let data;
-    try { data = JSON.parse(text); } catch (_) { throw new Error('Die Datei ist keine gültige JSON-Datei.'); }
+    if (await Zip.isZip(file)) {
+      data = await readZipBackup(file);
+    } else {
+      const text = await file.text();
+      try { data = JSON.parse(text); } catch (_) { throw new Error('Die Datei ist weder eine ZIP-Sicherung noch eine gültige JSON-Datei.'); }
+    }
     backup = validateBackup(data);
   } catch (err) {
     await ask({ title: 'Import nicht möglich', message: `${err.message}\nEs wurde nichts verändert.`, buttons: [{ label: 'OK', value: true, kind: 'primary' }] });
@@ -1607,7 +1717,9 @@ async function importFile(file, mode) {
   const fromDate = backup.exportedAt && !Number.isNaN(Date.parse(backup.exportedAt))
     ? ` vom ${formatDate(backup.exportedAt)}, ${fmtTime.format(new Date(backup.exportedAt))} Uhr` : '';
   const fileInfo = `Die Sicherung${fromDate} enthält ${plural(backup.addresses.length, 'Adresse', 'Adressen')}, `
-    + `${plural(backup.notes.length, 'Notiz', 'Notizen')} und ${plural(backup.photos.length, 'Foto', 'Fotos')}.`;
+    + `${plural(backup.notes.length, 'Notiz', 'Notizen')}, ${plural(backup.photos.filter((p) => p.kind !== 'video').length, 'Foto', 'Fotos')} `
+    + `und ${plural(backup.photos.filter((p) => p.kind === 'video').length, 'Video', 'Videos')}.`
+    + (backup.withoutVideos ? '\nHinweis: Diese Sicherung wurde ohne Videos erstellt.' : '');
 
   let toAddresses;
   let toNotes;
@@ -1634,7 +1746,7 @@ async function importFile(file, mode) {
     toPhotos = backup.photos.filter((p) => !existingPhotos.has(p.id) && noteAddress.has(p.noteId));
     const newA = toAddresses.filter((a) => !state.addresses.has(a.id)).length;
     const newN = toNotes.filter((n) => !state.notes.has(n.id)).length;
-    message = `${fileInfo}\nNeu: ${newA} Adressen, ${newN} Notizen, ${toPhotos.length} Fotos.\nAktualisiert: ${toAddresses.length - newA} Adressen, ${toNotes.length - newN} Notizen.\nVorhandene Daten bleiben erhalten.`;
+    message = `${fileInfo}\nNeu: ${newA} Adressen, ${newN} Notizen, ${mediaLabel(toPhotos.filter((p) => p.kind !== 'video').length, toPhotos.filter((p) => p.kind === 'video').length) || '0 Fotos'}.\nAktualisiert: ${toAddresses.length - newA} Adressen, ${toNotes.length - newN} Notizen.\nVorhandene Daten bleiben erhalten.`;
   }
   // Foto immer der Adresse seiner Notiz zuordnen.
   toPhotos = toPhotos.map((p) => ({ ...p, addressId: noteAddress.get(p.noteId) }));
@@ -1663,7 +1775,7 @@ async function importFile(file, mode) {
   forgetAllMediaUrls();
   await loadAll();
   toast(mode === 'replace' ? 'Daten ersetzt'
-    : `Import fertig: ${toAddresses.length} Adressen, ${toNotes.length} Notizen, ${toPhotos.length} Fotos übernommen`);
+    : `Import fertig: ${toAddresses.length} Adressen, ${toNotes.length} Notizen, ${toPhotos.length} Fotos/Videos übernommen`);
   return true;
 }
 
@@ -1886,8 +1998,11 @@ document.addEventListener('click', async (e) => {
         break;
       }
 
+      case 'record-video':
+        await recordVideo(el);
+        break;
+
       case 'export':
-        if (totalMediaCount()) toast('Sicherung wird erstellt …');
         await exportDownload();
         renderSettings();
         break;
@@ -1960,6 +2075,10 @@ function renderNotFound(message = 'Diese Seite gibt es nicht.') {
 
 function showError(err) {
   console.warn(err);
+  if (err && err.name === 'QuotaExceededError') {
+    toast('Speicher voll: Bitte eine Sicherung ohne Videos speichern und alte Videos löschen.');
+    return;
+  }
   toast(`Fehler: ${err && err.message ? err.message : err}`);
 }
 

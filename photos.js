@@ -67,6 +67,89 @@ async function processImage(file) {
   }
 }
 
+/* ---------- Videos: Vorschaubild und Länge ---------- */
+
+const VIDEO_WARN_BYTES = 100 * 1024 * 1024; // ab hier vor dem Hinzufügen nachfragen
+
+function waitForEvent(target, event, ms) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => done(new Error('Zeitüberschreitung')), ms);
+    const ok = () => done(null);
+    const fail = () => done(new Error('Video kann nicht gelesen werden'));
+    function done(err) {
+      clearTimeout(timer);
+      target.removeEventListener(event, ok);
+      target.removeEventListener('error', fail);
+      if (err) reject(err); else resolve();
+    }
+    target.addEventListener(event, ok);
+    target.addEventListener('error', fail);
+  });
+}
+
+/* Dunkles Platzhalterbild, falls der Browser das Videoformat nicht anzeigen kann. */
+async function placeholderThumb() {
+  const c = document.createElement('canvas');
+  c.width = 320;
+  c.height = 240;
+  const ctx = c.getContext('2d');
+  ctx.fillStyle = '#2b3138';
+  ctx.fillRect(0, 0, c.width, c.height);
+  ctx.fillStyle = '#9ba6b2';
+  ctx.beginPath();
+  ctx.moveTo(135, 90);
+  ctx.lineTo(195, 120);
+  ctx.lineTo(135, 150);
+  ctx.closePath();
+  ctx.fill();
+  const blob = await canvasToJpeg(c, THUMB_QUALITY);
+  c.width = 0;
+  c.height = 0;
+  return blob;
+}
+
+/* Video-Blob → { kind, blob, thumb, width, height, duration }.
+ * Das Video selbst wird nicht verändert; nur ein Standbild als Vorschau entsteht.
+ * known: Werte aus der Kamera (z. B. Länge – WebM-Aufnahmen enthalten oft keine). */
+async function processVideo(blob, known = {}) {
+  if (blob.type && !blob.type.startsWith('video/')) throw new Error(`„${blob.name || 'Datei'}“ ist kein Video.`);
+  const url = URL.createObjectURL(blob);
+  const v = document.createElement('video');
+  v.muted = true;
+  v.playsInline = true;
+  v.preload = 'auto';
+  let width = known.width || 0;
+  let height = known.height || 0;
+  let duration = known.duration || 0;
+  let thumb = null;
+  let canvas = null;
+  try {
+    v.src = url;
+    await waitForEvent(v, 'loadedmetadata', 10000);
+    width = v.videoWidth || width;
+    height = v.videoHeight || height;
+    if (Number.isFinite(v.duration) && v.duration > 0) duration = v.duration;
+    // Standbild kurz nach dem Anfang (das allererste Bild ist oft schwarz)
+    const at = Math.min(0.5, (duration || 1) / 4);
+    const seeked = waitForEvent(v, 'seeked', 5000);
+    v.currentTime = at;
+    await seeked.catch(() => {});
+    if (v.readyState < 2) await waitForEvent(v, 'loadeddata', 3000).catch(() => {});
+    if (v.videoWidth && v.readyState >= 2) {
+      canvas = drawScaled(v, v.videoWidth, v.videoHeight, THUMB_MAX);
+      thumb = await canvasToJpeg(canvas, THUMB_QUALITY);
+    }
+  } catch (_) {
+    /* Format kann hier nicht angezeigt werden → Platzhalter, das Video wird trotzdem gespeichert */
+  } finally {
+    v.removeAttribute('src');
+    v.load();
+    URL.revokeObjectURL(url);
+    if (canvas) { canvas.width = 0; canvas.height = 0; }
+  }
+  return { kind: 'video', blob, thumb: thumb || await placeholderThumb(), width, height, duration };
+}
+
 /* ---------- Vorschaubilder (Object-URLs, im Speicher zwischengespeichert) ---------- */
 
 const thumbCache = new Map(); // mediaId → Promise<{ url, duration } | null>
@@ -202,6 +285,13 @@ const Viewer = (() => {
     // Zurück-Taste (Android) / Browser-Zurück schließt die Ansicht statt die Seite zu verlassen
     window.addEventListener('popstate', () => {
       if (el.open) { historyPushed = false; el.close(); }
+    });
+    // WebM-Aufnahmen aus Chrome haben oft keine Längenangabe → Zeitleiste wäre unbrauchbar.
+    // Trick: ans Ende springen lassen, dann kennt der Browser die Länge, danach zurück an den Anfang.
+    videoEl.addEventListener('loadedmetadata', () => {
+      if (videoEl.duration !== Infinity) return;
+      videoEl.addEventListener('durationchange', () => { videoEl.currentTime = 0; }, { once: true });
+      videoEl.currentTime = 1e101;
     });
   }
 
