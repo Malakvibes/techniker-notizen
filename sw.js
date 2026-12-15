@@ -2,7 +2,7 @@
  *
  * WICHTIG: Nach jeder Änderung an einer App-Datei VERSION erhöhen,
  * sonst bekommen installierte Geräte die neue Version nicht. */
-const VERSION = 'v6';
+const VERSION = 'v7';
 const CACHE = `techniker-notizen-${VERSION}`;
 const FILES = [
   './',
@@ -21,6 +21,7 @@ const FILES = [
   './icons/icon-192.png',
   './icons/icon-512.png',
   './icons/apple-touch-icon.png',
+  './images/wolkenkraft-fx-mini.webp',
 ];
 
 self.addEventListener('install', (event) => {

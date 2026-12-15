@@ -2082,6 +2082,42 @@ function showError(err) {
   toast(`Fehler: ${err && err.message ? err.message : err}`);
 }
 
+/* ---------- Einmaliges Werbe-Popup (Gruß vom Entwickler) ---------- */
+
+const PROMO_KEY = 'tn-promo-wolkenkraft-shown';
+
+function showPromoOnce() {
+  try {
+    if (localStorage.getItem(PROMO_KEY)) return;
+  } catch (_) { return; }
+  if (!dialogEl || typeof dialogEl.showModal !== 'function' || dialogEl.open) return;
+  // sofort merken, damit es wirklich nur ein einziges Mal erscheint
+  try { localStorage.setItem(PROMO_KEY, new Date().toISOString()); } catch (_) { return; }
+
+  dialogEl.classList.add('promo');
+  dialogEl.innerHTML = `
+    <form method="dialog" class="promo-card">
+      <button class="promo-close" value="close" aria-label="Schließen">×</button>
+      <span class="promo-badge">Anzeige</span>
+      <div class="promo-image">
+        <img src="images/wolkenkraft-fx-mini.webp" alt="Wolkenkraft FX Mini Vaporizer in Holzoptik">
+        <span class="promo-sticker">TOP<br>DEAL</span>
+      </div>
+      <p class="promo-brand">WOLKENKRAFT</p>
+      <h2 class="promo-title">FX Mini · Holzoptik</h2>
+      <p class="promo-price">99&nbsp;€</p>
+      <p class="promo-slogan">Einmaliger Preis, endloser Spaß</p>
+      <button class="promo-cta" value="cta">Jetzt zuschlagen</button>
+      <p class="promo-fine">Nur solange der Vorrat reicht.</p>
+    </form>`;
+  const onClose = () => {
+    dialogEl.removeEventListener('close', onClose);
+    dialogEl.classList.remove('promo');
+  };
+  dialogEl.addEventListener('close', onClose);
+  dialogEl.showModal();
+}
+
 /* ---------- Start ---------- */
 
 async function requestPersistence() {
@@ -2115,6 +2151,7 @@ async function start() {
   render();
   requestPersistence();
   registerServiceWorker();
+  setTimeout(showPromoOnce, 900);
 }
 
 start();

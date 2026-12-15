@@ -582,6 +582,57 @@ dialog::backdrop { background: rgba(0, 0, 0, .5); }
 .dialog-buttons { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: .5rem; margin-top: 1rem; }
 .dialog-buttons .btn { flex: 1 1 auto; }
 
+/* ---------- Werbe-Popup (einmalig) ---------- */
+
+dialog.promo {
+  width: min(88vw, 360px);
+  border: none;
+  border-radius: 20px;
+  background: #fff;
+  color: #1b1f24;
+  overflow: hidden;
+  animation: promo-in .45s cubic-bezier(.2, 1.4, .4, 1);
+}
+dialog.promo::backdrop { background: rgba(10, 20, 40, .7); }
+@keyframes promo-in { from { transform: scale(.6); opacity: 0; } to { transform: scale(1); opacity: 1; } }
+
+.promo-card { position: relative; padding: 1rem 1.2rem 1.1rem; text-align: center; }
+.promo-close {
+  position: absolute; top: .4rem; right: .5rem;
+  width: 36px; height: 36px; border: none; border-radius: 50%;
+  background: rgba(0, 0, 0, .06); color: #444; font-size: 1.4rem; line-height: 1; cursor: pointer;
+}
+.promo-badge {
+  position: absolute; top: .75rem; left: .9rem;
+  font-size: .65rem; letter-spacing: .08em; text-transform: uppercase;
+  color: #777; border: 1px solid #ccc; border-radius: 4px; padding: .05rem .35rem;
+}
+.promo-image { position: relative; margin: 1.4rem auto .2rem; width: 75%; }
+.promo-image img { display: block; width: 100%; height: auto; }
+.promo-sticker {
+  position: absolute; top: 4%; right: -6%;
+  width: 64px; height: 64px; border-radius: 50%;
+  display: grid; place-items: center;
+  background: #e53935; color: #fff; font-weight: 800; font-size: .8rem; line-height: 1.05;
+  transform: rotate(14deg); box-shadow: 0 4px 12px rgba(229, 57, 53, .45);
+  animation: promo-pulse 1.4s ease-in-out infinite;
+}
+@keyframes promo-pulse { 50% { transform: rotate(14deg) scale(1.1); } }
+.promo-brand { margin: 0; font-size: .75rem; letter-spacing: .3em; color: #2a7fd4; font-weight: 700; }
+.promo-title { margin: .15rem 0 .3rem; font-size: 1.25rem; }
+.promo-price { margin: 0; font-size: 2.4rem; font-weight: 900; color: #e53935; line-height: 1.1; }
+.promo-slogan { margin: .35rem 0 .9rem; font-style: italic; font-weight: 600; color: #6b4a22; }
+.promo-cta {
+  width: 100%; min-height: var(--tap); border: none; border-radius: 999px;
+  background: linear-gradient(135deg, #ff9800, #e53935); color: #fff;
+  font-family: inherit; font-size: 1.05rem; font-weight: 800; cursor: pointer;
+  box-shadow: 0 6px 16px rgba(229, 57, 53, .35);
+}
+.promo-fine { margin: .6rem 0 0; font-size: .7rem; color: #999; }
+@media (prefers-reduced-motion: reduce) {
+  dialog.promo, .promo-sticker { animation: none; }
+}
+
 /* ---------- Toast ---------- */
 
 .toast {
